@@ -1,0 +1,8 @@
+id: color_yolo_shuzi
+name: Color_yolo_shuzi
+version: 1.3.0
+author: a
+icon: ''
+desc: YOLO颜色 + 数字圆环检测
+files:
+  - 2-1 Color_YOLO通信.py
