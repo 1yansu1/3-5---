@@ -3,8 +3,9 @@ OBJ/
 Listings/
 Objects/
 
-# Keil 编译日志
+# Keil 编译日志与临时锁文件
 *.log
+*.log.lock
 build_log*.txt
 
 # Keil 界面布局（个人窗口位置，与编译无关）
