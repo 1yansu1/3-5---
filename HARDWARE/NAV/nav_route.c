@@ -27,8 +27,8 @@
 #define NAV_START_DIAG_SIDE     0U      /* 0 = 车头左前（图左下） */
 #define NAV_TURN_TOL            2.0f    /* 差这么小就不再转 */
 
-/* 每个扫码 / 搬运 / 放置点停多久（ms）。现在只是停车等，
-   后面在 Nav_ActionBegin() 里接动作表。 */
+/* 每个点位默认停多久（ms）。原料区抓取 / 粗加工区对位会等动作完成，
+   完成后 Nav_ActionDone() 跳过剩余等待；其余点位只按这个时间停车。 */
 #define NAV_ACTION_PAUSE_MS     4000U
 #define NAV_HOME_PAUSE_MS       2000U
 
@@ -49,7 +49,7 @@ typedef struct
     u8  cx;         /* 停车栅格 x */
     u8  cy;         /* 停车栅格 y */
     s16 heading;    /* 停稳后车头朝向（场地角 0/90/180/270） */
-    u8  action;     /* NavAct_t，后面用来接动作表 */
+    u8  action;     /* NavAct_t，决定到站后等哪类动作 */
     u16 pause_ms;   /* 停多久 */
     s16 extra_mm;   /* 最后一段再多走这么多 mm（非整格用） */
     s16 extra_r_mm; /* 最后一段是向右时用的额外距离（和上面分开） */
@@ -63,7 +63,7 @@ static const NavStop_t s_route[] =
 {
     /* cx  cy  heading  action                 pause */
     { 40U, 25U,   0U,   NAV_ACT_QR,           NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},  /* 二维码板前，车头朝图右 */
-    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, -20, 160,  30,   0},  /* 原料区，车头朝图上 */
+    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, -20, 160,  30,   0},  /* 原料区，车头朝图右（左侧对着原料区） */
     { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},  /* 粗加工区，车头朝图左（左侧对着粗加工区）：放 3 个 */
     { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},  /* 原地取 3 个（同朝向） */
     {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, 100,   0,  50,   0},  /* 暂存区，车头朝图左：放 3 个 */
@@ -77,8 +77,7 @@ static const NavStop_t s_route[] =
 #define NAV_STOP_COUNT  (sizeof(s_route) / sizeof(s_route[0]))
 
 /* 调试时只跑前几个点：1 = 只去二维码，2 = 再去原料区……
-   整条路线是 10。第一次试车默认只跑第 1 个点（二维码），
-   确认没问题再把 NAV_ROUTE_LIMIT 改大。 */
+   整条路线是 10（当前跑全程）。试车可以先改小，确认无误再改回 10。 */
 #define NAV_ROUTE_LIMIT         10U
 
 /*============================ 路径分段 ============================*/
@@ -125,11 +124,10 @@ static u8  s_action_wait = 0U;   /* 1 = 正在等外部动作（原料区抓取）完成 */
 static u8  s_action_skip = 0U;   /* 1 = 动作做完了，不用再等 pause_ms */
 
 /*============================ 动作入口 ============================*/
-/* TODO：以后在这里接扫码 / 搬运 / 放置的动作表。
-   例如把原来 main.c 里的 SeqAction_t actions[] 接进来：
-       KeySeq_Task(&seq, actions, action_count);
-   或者启动 Grab_Start()，然后让状态机等它完成。
-   现在只靠下面的 pause_ms 停车等待。 */
+/* 原料区抓取：置 s_action_wait，main.c 每圈调 Grab_Task()；
+   粗加工区放置对位：置 s_action_wait，main.c 每圈调 Place_Task()。
+   两者完成后 main.c 调 Nav_ActionDone() 放行，跳过剩余 pause_ms。
+   扫码、粗加工区取料、暂存区目前只靠 pause_ms 停车等待。 */
 static void Nav_ActionBegin(u8 action)
 {
     s_action_wait = 0U;
