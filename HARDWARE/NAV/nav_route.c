@@ -63,7 +63,7 @@ static const NavStop_t s_route[] =
 {
     /* cx  cy  heading  action                 pause */
     { 40U, 25U,   0U,   NAV_ACT_QR,           NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},  /* 二维码板前，车头朝图右 */
-    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, -20, 160,  30,   0},  /* 原料区，车头朝图右（左侧对着原料区） */
+    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, -20, 160,  80, -40},  /* 原料区，车头朝图右（左侧对着原料区）；向上少走 40mm，向左多走 50mm */
     { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},  /* 粗加工区，车头朝图左（左侧对着粗加工区）：放 3 个 */
     { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},  /* 原地取 3 个（同朝向） */
     {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, 100,   0,  50,   0},  /* 暂存区，车头朝图左：放 3 个 */

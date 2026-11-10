@@ -125,14 +125,14 @@ const u8    g_stepper_auto_correct  = STEPPER_AUTO_CORRECT;
 
 /* 视觉触发窗口：MaixCAM 目标中心进入这个范围才算到位
    （640x480 画面像素，原点在左上角） */
-#define VISION_TARGET_X         340      /* 目标中心 X 坐标 */
-#define VISION_TARGET_Y         255      /* 目标中心 Y 坐标 */
+#define VISION_TARGET_X         320      /* 目标中心 X：画面正中 */
+#define VISION_TARGET_Y         240      /* 目标中心 Y：画面正中 */
 #define VISION_TOL_X            15       /* X 允许误差 ±15 像素 */
 #define VISION_TOL_Y            10       /* Y 允许误差 ±10 像素 */
 
 /* 每条舵机动作后等多久再执行下一条（ms），让舵机转到位；
    步进动作内部是阻塞的，转完才返回，不需要额外等 */
-#define VISION_SERVO_GAP_MS     500U
+#define VISION_SERVO_GAP_MS     350U
 
 /* 动作表循环：前 4 下只跑一次，之后从第 5 下开始循环，共 3 轮 */
 #define SEQ_PASS_COUNT          3U
@@ -1051,7 +1051,7 @@ static u8 KeySeq_Task(const SeqParams_t *p,
        段 2：第 14～24 步  （下标 13～23）
        段 3：第 25～34 步  （下标 24～33）
        每条动作单独执行：步进动作 Stepper_TurnRevs 内部阻塞，转完才返回；
-       舵机动作只发指令，后面额外等 VISION_SERVO_GAP_MS（0.5 秒）。
+       舵机动作只发指令，后面额外等 VISION_SERVO_GAP_MS（0.35 秒）。
        序列期间按 K1 仍然会被吞掉。 */
     if ((s_vision_stage == 1U) || (s_vision_stage == 3U) || (s_vision_stage == 5U))
     {
@@ -1201,28 +1201,38 @@ static u8 KeySeq_Task(const SeqParams_t *p,
    抓取期间 K1 由主循环处理，按一下立刻停车退出。 */
 
 #define GRAB_STILL_PX          8       /* 坐标变化小于它算“没动”（像素） */
-#define GRAB_STILL_MS          300U    /* 连续这么久没动 = 物料停稳 */
+#define GRAB_STILL_MS          100U    /* 连续这么久没动 = 物料停稳（100ms，别用 300ms） */
 #define GRAB_ALIGN_DEADBAND    8       /* 对准死区（像素） */
 #define GRAB_ALIGN_MM_PER_PX   0.45f   /* 1 像素约多少毫米：决定每步走多远，实车可微调 */
 #define GRAB_ALIGN_MAX_STEP_MM 40      /* 单次修正最大步长 mm */
 #define GRAB_ALIGN_MIN_STEP_MM 2       /* 单次修正最小步长 mm */
 #define GRAB_ALIGN_SPEED       120     /* 修正时的速度 mm/s（慢一点更准） */
 #define GRAB_ALIGN_SPEED_MIN   60      /* 小步长时的速度：步子越小走得越慢，别一窜一窜 */
+#define GRAB_ALIGN_STRAFE_PCT  50      /* 横移（画面 y，偏上/偏下）步长和速度缩放：太小会慢，太大会冲过头 */
 #define GRAB_ALIGN_YAW_TOL_DEG 1.2f    /* 对位期间车头偏离超过它就先转回原角度 */
 #define GRAB_ALIGN_YAW_MAX_DEG 5.0f    /* 单次回正最大角度 */
 #define GRAB_ALIGN_YAW_SPEED   100     /* 回正转速 mm/s（原地转） */
-#define GRAB_ARM_SETTLE_MS     1000U   /* 舵机动作完再等这么久，机械臂彻底到位才允许对位 */
+#define GRAB_ARM_SETTLE_MS     400U    /* 舵机动作完再等这么久，机械臂彻底到位才允许对位 */
 #define GRAB_ALIGN_MAX_MOVES   20U     /* 最多修正这么多次，防止方向接反越走越远 */
 #define GRAB_ALIGN_LOST_TOL    30      /* 丢目标时，最后一次误差小于它就算对准 */
 #define GRAB_ALIGN_LOST_MS     1500U   /* 丢目标超过这么久：不再等，直接抓 */
-#define GRAB_ARRIVE_TOL_PX     15      /* 物块要回到对位点 ±这么多像素内、停稳才开抓（前后） */
-#define GRAB_ARRIVE_TOL_Y_PX   10      /* 竖直方向（离车远近）要求更严：±10 像素 */
+#define GRAB_LOST_GRAB_ENABLE   0       /* 1 = 丢目标超时后按最后坐标盲抓（原逻辑）；0 = 一直等目标回来 */
+#define GRAB_ARRIVE_TOL_PX     20      /* 水平方向：物块回到对位记录点 ±20 像素内、停稳才开抓 */
+#define GRAB_ARRIVE_TOL_Y_PX   15      /* 竖直方向：物块回到对位记录点 ±15 像素内、停稳才开抓 */
+
+/* 1 = 对位完成后直接抓第一段，不再等 GO / T / 记录点（和 2-5 物料抓取一样）。
+   0 = 原来的流程：发 GO，等摄像头回 T，再等物料回到记录点。 */
+#define GRAB_FIRST_DIRECT       0
+
+/* 1 = 抓取前还要求物料连续 300ms 不动；0 = 坐标进窗口就抓（2-5 物料抓取的做法）。
+   摄像头框有抖动时，1 会导致 Grab_Still() 永远不返回，物料到了也不抓。 */
+#define GRAB_AT_REF_STILL       1
 #define GRAB_LOST_HOLD_MS      300U    /* 单帧丢检不超过这么久：不算物块动了 */
 
 /* ---------- 粗加工区放置对位：三个带数字的圆（左=1，中=2，右=3） ---------- */
-#define PLACE_TARGET_X          320     /* 视觉中心 x（640x480 画面正中，摄像头发绝对像素坐标） */
-#define PLACE_TARGET_Y          240     /* 视觉中心 y：中间圆的圆心要对准这里 */
-#define PLACE_TOL_PX            6       /* x/y 对准死区（像素） */
+#define PLACE_TARGET_X          330     /* 圆环对位目标 x（调试设定，摄像头发绝对像素坐标） */
+#define PLACE_TARGET_Y          250     /* 圆环对位目标 y：中间圆的圆心要对准这里 */
+#define PLACE_TOL_PX            5       /* x/y 对准死区（像素）：只允许 5 像素以内 */
 #define PLACE_TILT_TOL_DEG      0.6f    /* 两点连线的 y 差死区：0.6° 约 3 像素 */
 #define PLACE_MM_PER_PX         0.45f   /* 像素 -> 毫米 */
 #define PLACE_STEP_MAX_MM       40      /* 单次平移最大步长 mm */
@@ -1233,12 +1243,13 @@ static u8 KeySeq_Task(const SeqParams_t *p,
 #define PLACE_TURN_MAX_DEG      10.0f   /* 单次最大转角 */
 #define PLACE_TURN_MIN_DEG      0.3f    /* 单次最小转角 */
 #define PLACE_TURN_SPEED        110     /* 原地转速度（慢点，别转过头） */
-#define PLACE_MAX_MOVES         30U     /* 最多修正这么多次 */
-#define PLACE_WAIT_TIMEOUT_MS   8000U   /* 凑不齐三个圆：超时放弃对位 */
+#define PLACE_MAX_MOVES         200U    /* 连续纠正直到对准：上限只防跑飞 */
+#define PLACE_WAIT_TIMEOUT_MS   30000U  /* 凑不齐三个圆/摄像头重启：等它恢复，别急着退出对位 */
 #define PLACE_STILL_PX          5       /* 圆坐标变化小于它算“没动”（像素） */
 #define PLACE_STILL_MS          250U    /* 连续这么久没动才算画面停稳 */
-#define PLACE_TOTAL_TIMEOUT_MS  20000U  /* 对位总超时：等不到两边圆的数据也不能卡死 */
+#define PLACE_TOTAL_TIMEOUT_MS  120000U /* 连续纠正直到对准：总超时只防跑飞 */
 #define PLACE_TURN_DIR_INIT     (-1)    /* 倾角为正时先按这个方向转，反了自动翻 */
+#define PLACE_Y_DIR_INIT        (-1)    /* 上下（画面 y）纠正方向：实车反了就改这里 */
 #define GRAB_RETURN_SPEED      180     /* 抓完转回原角度的速度 mm/s */
 #define GRAB_RETURN_TOL_DEG    1.5f    /* 偏差小于它就不转（度） */
 
@@ -1268,6 +1279,7 @@ static u32 s_still_tick;
 static u8  s_still_init;
 static u8  s_align_moves;       /* 本轮已经修正了几次 */
 static u8  s_grab_count;        /* 第几次到原料区抓取（0=第一次） */
+static char s_grab_order[4];   /* 本轮二维码顺序，摄像头重启后要重发 SET */
 static u8  s_align_gain;        /* 修正增益（%），误差不缩小就减半 */
 static u8  s_align_have_last;   /* 1 = 本轮对位见过物块坐标 */
 static s32 s_align_last_err;    /* 最后一次看到物块时的误差（像素） */
@@ -1281,6 +1293,7 @@ static u8  s_grab_ref_ok;       /* 1 = 触发点有效 */
 
 static u8  s_place_started;    /* 0 = 刚到放置点，还没初始化 */
 static u8  s_ring_mode;        /* 1 = 已让摄像头进入找圆模式（只在粗加工区用） */
+static u32 s_ring_tick;        /* RING 心跳重发计时：摄像头重启后能自动恢复找圆 */
 static u8  s_place_moves;      /* 已经修正了几次 */
 static u32 s_place_start_tick; /* 进入放置点的时刻（等圆超时用） */
 static u32 s_place_frames;     /* 上一次处理的圆坐标行数 */
@@ -1309,6 +1322,7 @@ static s32 s_align_prev_err;    /* 上一次修正前的误差 */
 static u8  s_align_have_prev;   /* 1 = 有上一次误差记录 */
 static u8  s_align_started;    /* 0 = 刚进对位，要先给摄像头发 ALL */
 static u32 s_align_tick;       /* 发完 ALL 的等待计时 */
+static u32 s_align_all_tick;   /* ALL 重发计时，防丢 */
 static u32 s_arm_settle_tick;  /* 舵机动作完的稳定计时 */
 static float s_align_yaw;      /* 对位开始时记下的车头方向：整个过程不转向 */
 static u32 s_align_see_tick;   /* 对位时最近一次看到物块的时刻 */
@@ -1316,6 +1330,7 @@ static float s_grab_yaw;          /* 抓取前记下的车头角度 */
 static u8    s_grab_yaw_ok;       /* 1 = 记下的角度有效 */
 static u8    s_turn_back_started; /* 1 = 已经发了转回原角度的动作 */
 static u8    s_switch_armed;      /* 1 = 已收到 T，正在等下一个物块进画面 */
+static u32   s_switch_cmd_tick;  /* 001_OK/002_OK 重发计时，防丢 */
 static u32   s_switch_frames;     /* 收到 T 时已经收到的坐标行数 */
 
 static void Grab_Reset(void)
@@ -1330,7 +1345,9 @@ static void Grab_Reset(void)
     s_align_moves = 0U;
     s_align_started = 0U;
     s_align_tick    = 0U;
+    s_align_all_tick = 0U;
     s_grab_count      = 0U;
+    s_grab_order[0]   = '\0';
     s_align_gain      = 100U;
     s_align_have_last = 0U;
     s_align_last_err  = 0;
@@ -1345,6 +1362,7 @@ static void Grab_Reset(void)
     s_grab_yaw_ok     = 0U;
     s_switch_armed      = 0U;
     s_switch_frames     = 0U;
+    s_switch_cmd_tick   = 0U;
     s_turn_back_started = 0U;
 }
 
@@ -1413,6 +1431,7 @@ static u8 Grab_AlignTask(void)
         /* 离太近时物块可能出画面 / 检不出来：
            见过物块的话，最后一次已经在死区附近就算对准；
            丢太久就放弃对位直接抓，不能一直卡在这里 */
+#if GRAB_LOST_GRAB_ENABLE
         if (s_align_have_last != 0U)
         {
             if (s_align_last_err <= GRAB_ALIGN_LOST_TOL)
@@ -1426,6 +1445,14 @@ static u8 Grab_AlignTask(void)
                 return 1U;
             }
         }
+#else
+        /* 丢目标不盲抓：继续等摄像头重新看到目标，不拿最后坐标硬抓 */
+        (void)s_align_have_last;
+        (void)s_align_last_err;
+        (void)s_align_last_tick;
+        (void)s_align_last_x;
+        (void)s_align_last_y;
+#endif
         return 0U;                  /* 没看到物料，等 */
     }
 
@@ -1521,6 +1548,21 @@ static u8 Grab_AlignTask(void)
         spd = (s16)GRAB_ALIGN_SPEED;
     }
 
+    /* 横移（偏上/偏下）比直行更容易冲过头：先把步长按比例缩小，速度跟着降 */
+    if (Demo_Abs(ey) >= Demo_Abs(ex))
+    {
+        step = (step * GRAB_ALIGN_STRAFE_PCT) / 100;
+        if (step < GRAB_ALIGN_MIN_STEP_MM)
+        {
+            step = GRAB_ALIGN_MIN_STEP_MM;
+        }
+        spd = (s16)(GRAB_ALIGN_SPEED_MIN + step);
+        if (spd > GRAB_ALIGN_SPEED)
+        {
+            spd = (s16)GRAB_ALIGN_SPEED;
+        }
+    }
+
     if (Demo_Abs(ey) >= Demo_Abs(ex))
     {
         /* 偏上 -> 向右（正），偏下 -> 向左（负） */
@@ -1569,7 +1611,11 @@ static u8 Grab_AtRefPoint(void)
         }
     }
 
-    return Grab_Still(x, y);        /* 到位了还要停稳 */
+#if GRAB_AT_REF_STILL
+    return Grab_Still(x, y);        /* 进窗口后再等 300ms 停稳 */
+#else
+    return 1U;                      /* 和 2-5 物料抓取一样：进窗口就抓，不等停稳 */
+#endif
 }
 
 /* 执行一条动作：步进要等转完，舵机要等 VISION_SERVO_GAP_MS */
@@ -1705,13 +1751,17 @@ static u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
             s_grab_yaw_ok = 1U;
 
             /* 第一次抓取用第 1 组，第二次抓取用第 3 组 */
-            if (s_grab_count == 0U)
             {
-                Grab_SendOrder(s_qr_g[0]);
-            }
-            else
-            {
-                Grab_SendOrder(s_qr_g[2]);
+                const char *ord;
+                u8 k;
+                ord = (s_grab_count == 0U) ? s_qr_g[0] : s_qr_g[2];
+                for (k = 0U; (k < 3U) && (ord[k] != '\0'); k++)
+                {
+                    s_grab_order[k] = ord[k];
+                }
+                s_grab_order[k] = '\0';
+                Grab_SendOrder(s_grab_order);
+                delay_ms(60);   /* 给摄像头一帧时间处理 SET，再发后面的 OK */
             }
             s_grab_count++;
 
@@ -1763,6 +1813,7 @@ static u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
             {
                 /* 对位前让摄像头先认全部物料 */
                 MaixCAM_SendString("ALL\n");
+                s_align_all_tick = Tick_Get();
                 s_align_started   = 1U;
                 s_align_gain      = 100U;
                 s_align_have_last = 0U;
@@ -1776,21 +1827,53 @@ static u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
                 break;
             }
 
-            if (Tick_Elapsed(s_align_tick) < 200U)
+            if (Tick_Elapsed(s_align_all_tick) >= 2000U)
+            {
+                MaixCAM_SendString("ALL\n");   /* 防丢：对位期间每 2000ms 重发 */
+                s_align_all_tick = Tick_Get();
+            }
+
+            if (Tick_Elapsed(s_align_tick) < 100U)
             {
                 break;                  /* 给摄像头一点时间切模式 */
             }
 
             if (Grab_AlignTask() != 0U)
             {
+#if GRAB_FIRST_DIRECT
+                /* 对位用的就是当前物料：直接抓第一段。
+                   2-5 物料抓取就是坐标进窗口立刻执行 3~13，
+                   不再等 GO / T / 300ms 停稳。
+                   GO 先发，让摄像头退出 ALL；第一段抓完发 001_OK 切下一个目标。 */
+                if (s_grab_order[0] != '\0')
+                {
+                    Grab_SendOrder(s_grab_order);
+                    delay_ms(60);
+                }
+                MaixCAM_ClearTargetSwitched();
+                MaixCAM_SendString("GO\n");
+                s_align_started = 0U;
+                s_align_moves   = 0U;
+                s_switch_armed  = 0U;
+                s_grab_idx      = 2U;
+                s_grab_end      = 12U;
+                s_still_init    = 0U;
+                s_grab_state    = GRAB_RUN;
+#else
                 /* 对好位：让摄像头切回按顺序识别，
                    等它确认并看到当前目标物块后再开始抓，
                    否则还没切过去就动手，抓的顺序会不对 */
+                if (s_grab_order[0] != '\0')
+                {
+                    Grab_SendOrder(s_grab_order);
+                    delay_ms(60);
+                }
                 MaixCAM_ClearTargetSwitched();
                 MaixCAM_SendString("GO\n");
                 s_align_started = 0U;
                 s_align_moves   = 0U;
                 s_grab_state    = GRAB_WAIT_SWITCH;
+#endif
             }
             break;
 
@@ -1809,14 +1892,26 @@ static u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
                 if (s_grab_seg == 0U)
                 {
                     MaixCAM_ClearTargetSwitched();
+                    if (s_grab_order[0] != '\0')
+                    {
+                        Grab_SendOrder(s_grab_order);
+                        delay_ms(60);   /* 给摄像头一帧时间处理 SET，再发后面的 OK */
+                    }
                     MaixCAM_SendString("001_OK\n");
+                    s_switch_cmd_tick = Tick_Get();
                     s_grab_seg   = 1U;
                     s_grab_state = GRAB_WAIT_SWITCH;
                 }
                 else if (s_grab_seg == 1U)
                 {
                     MaixCAM_ClearTargetSwitched();
+                    if (s_grab_order[0] != '\0')
+                    {
+                        Grab_SendOrder(s_grab_order);
+                        delay_ms(60);   /* 给摄像头一帧时间处理 SET，再发后面的 OK */
+                    }
                     MaixCAM_SendString("002_OK\n");
+                    s_switch_cmd_tick = Tick_Get();
                     s_grab_seg   = 2U;
                     s_grab_state = GRAB_WAIT_SWITCH;
                 }
@@ -1835,7 +1930,27 @@ static u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
         case GRAB_WAIT_SWITCH:
             if (MaixCAM_TargetSwitched() == 0U)
             {
-                break;                  /* 等摄像头确认已经切到下一个目标 */
+                if ((s_grab_seg == 1U) || (s_grab_seg == 2U))
+                {
+                    if (Tick_Elapsed(s_switch_cmd_tick) >= 2000U)
+                    {
+                        if (s_grab_order[0] != '\0')
+                        {
+                            Grab_SendOrder(s_grab_order);
+                            delay_ms(60);   /* 给摄像头一帧时间处理 SET，再发后面的 OK */
+                        }
+                        if (s_grab_seg == 1U)
+                        {
+                            MaixCAM_SendString("001_OK\n");
+                        }
+                        else
+                        {
+                            MaixCAM_SendString("002_OK\n");
+                        }
+                        s_switch_cmd_tick = Tick_Get();
+                    }
+                }
+                break;
             }
 
             if (s_switch_armed == 0U)
@@ -1905,11 +2020,65 @@ static u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
 }
 
 
+/* 抓取过程调试：NAV 模式下覆盖 OLED 第 4 行，只显示、不影响抓取逻辑。
+   G:SET1/SET2/ARM/ALGN/WAIT/RUN/TURN/DONE = 抓取状态；
+   C:NO = 摄像头掉线，C:0 = 在线但没目标，C:Y = 有目标；
+   Axx = 本轮对位已经修正了几次。 */
+static void Grab_ShowDebug(void)
+{
+    const char *gs;
+    const char *cam;
+    char buf[17];
+    u8 n;
+
+    switch (s_grab_state)
+    {
+        case GRAB_SETUP_STEP:  gs = "SET1"; break;
+        case GRAB_SETUP_SERVO: gs = "SET2"; break;
+        case GRAB_ARM_SETTLE:  gs = "ARM "; break;
+        case GRAB_ALIGN:       gs = "ALGN"; break;
+        case GRAB_WAIT_SWITCH: gs = "WAIT"; break;
+        case GRAB_RUN:         gs = "RUN "; break;
+        case GRAB_TURN_BACK:   gs = "TURN"; break;
+        case GRAB_DONE:        gs = "DONE"; break;
+        default:               gs = "IDLE"; break;
+    }
+
+    if (MaixCAM_Online() == 0U)
+    {
+        cam = "NO";
+    }
+    else if (MaixCAM_HasTarget() == 0U)
+    {
+        cam = "0 ";
+    }
+    else if (MaixCAM_TargetSwitched() == 0U)
+    {
+        cam = "Y ";                 /* 有目标，但还没收到 T<数字> 确认 */
+    }
+    else
+    {
+        cam = "YT";                 /* 有目标且已收到 T：说明 GO 已经到摄像头 */
+    }
+
+    n = (u8)sprintf(buf, "G:%-4s C:%s A%02u", gs, cam,
+                    (unsigned)s_align_moves);
+    while (n < 16U)
+    {
+        buf[n] = ' ';
+        n++;
+    }
+    buf[16] = '\0';
+
+    OLED_IIC_ShowString(4, 1, buf);
+}
+
+
 /*============================ 粗加工区放置对位 ============================*/
 /* 在粗加工区停车后调用：摄像头发三个圆的【框中心】，三点连成一条水平线。
    1) 这条线偏离水平的角度 -> 转车
-   2) 中间圆的圆心 y = PLACE_TARGET_Y(240) -> 左右横移（离车距离，视觉正中间）
-   3) 中间圆的圆心 x = PLACE_TARGET_X(320) -> 前后移动（沿排方向，视觉正中间）
+   2) 中间圆的圆心 y = PLACE_TARGET_Y(250) -> 左右横移（离车距离）
+   3) 中间圆的圆心 x = PLACE_TARGET_X(330) -> 前后移动（沿排方向）
    返回 1 = 对位完成（或超时/次数到上限，继续走流程） */
 static void Place_Reset(void)
 {
@@ -1921,7 +2090,7 @@ static void Place_Reset(void)
     s_place_frames     = 0U;
     s_place_have_y     = 0U;
     s_place_have_x     = 0U;
-    s_place_y_dir      = 1;
+    s_place_y_dir      = (s16)PLACE_Y_DIR_INIT;
     s_place_x_dir      = 1;
     s_place_last_axis  = 0U;
     s_place_prev_y     = 0;
@@ -2461,6 +2630,12 @@ int main(void)
         {
             last_ui = Tick_Get();
             Nav_Show();
+
+            /* 原料区抓取期间用第 4 行覆盖显示抓取状态，粗加工区对位时不覆盖 */
+            if ((Nav_ActionBusy() != 0U) && (Nav_ActionIsPlace() == 0U))
+            {
+                Grab_ShowDebug();
+            }
         }
 
         /* 原料区自动抓取 / 粗加工区三圆视觉对位：导航等动作完成时推进 */
@@ -2470,17 +2645,22 @@ int main(void)
             {
                 /* 只有到粗加工区才让摄像头找三个圆；
                    原料区抓物料时圆检测完全关掉，不占算力也不画多余的框 */
-                if (s_ring_mode == 0U)
+                if ((s_ring_mode == 0U) || (Tick_Elapsed(s_ring_tick) >= 2000U))
                 {
                     MaixCAM_SendString("RING\n");
-                    s_ring_mode = 1U;
+                    s_ring_mode  = 1U;
+                    s_ring_tick  = Tick_Get();
                 }
 
                 if (Place_Task() != 0U)
                 {
                     MaixCAM_SendString("RING_OFF\n");
                     s_ring_mode = 0U;
-                    Nav_ActionDone();
+
+                    /* 粗加工区对位完成：停在原地，不再执行后面的
+                       取料 / 暂存 / 回启停区，方便现场单独调对位 */
+                    Place_Reset();
+                    Nav_Stop();
                 }
             }
             else if (Grab_Task(&seq, actions, action_count) != 0U)
@@ -2509,6 +2689,7 @@ int main(void)
                      (CarPID_GetState() != CARPID_RUNNING))
             {
                 Grab_Reset();   /* 新的一轮：抓取流程从头开始，顺序用第一批 */
+                Place_Reset();  /* 对位状态也从头开始 */
                 Nav_Start();
             }
 
