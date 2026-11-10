@@ -1,0 +1,11 @@
+{
+    // Keil 工程源文件为 GBK(GB2312) 编码，让 VSCode 自动识别，避免中文注释乱码
+    "files.autoGuessEncoding": true,
+    "files.encoding": "gbk",
+    "[c]": {
+        "files.encoding": "gbk"
+    },
+    "[cpp]": {
+        "files.encoding": "gbk"
+    }
+}
