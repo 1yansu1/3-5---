@@ -1248,6 +1248,7 @@ static u8 KeySeq_Task(const SeqParams_t *p,
 #define PLACE_STILL_PX          5       /* 圆坐标变化小于它算“没动”（像素） */
 #define PLACE_STILL_MS          250U    /* 连续这么久没动才算画面停稳 */
 #define PLACE_TOTAL_TIMEOUT_MS  120000U /* 连续纠正直到对准：总超时只防跑飞 */
+#define PLACE_SERVO_GAP_MS      700U    /* 放置动作每个舵机后等它到位（ms），2号舵机要转180° */
 #define PLACE_TURN_DIR_INIT     (-1)    /* 倾角为正时先按这个方向转，反了自动翻 */
 #define PLACE_Y_DIR_INIT        (-1)    /* 上下（画面 y）纠正方向：实车反了就改这里 */
 #define GRAB_RETURN_SPEED      180     /* 抓完转回原角度的速度 mm/s */
@@ -1318,6 +1319,11 @@ static s16 s_place_still_y[3];
 static u8  s_place_still_init; /* 1 = 停稳判断已经起步 */
 static u32 s_place_still_tick; /* 画面最近一次动过的时刻 */
 static u32 s_place_dbg_tick;   /* 调试行节流 */
+static u8  s_place_phase;      /* 0 = 三圆对位，1 = 执行放置动作 */
+static u8  s_place_act_idx;    /* 放置动作表当前下标 */
+static u8  s_place_act_busy;   /* 1 = 上一条放置动作还没完成 */
+static u8  s_place_act_axis;   /* 1/2 = 步进轴，0 = 舵机 */
+static u32 s_place_act_tick;   /* 舵机动作开始时刻 */
 static s32 s_align_prev_err;    /* 上一次修正前的误差 */
 static u8  s_align_have_prev;   /* 1 = 有上一次误差记录 */
 static u8  s_align_started;    /* 0 = 刚进对位，要先给摄像头发 ALL */
@@ -2079,7 +2085,8 @@ static void Grab_ShowDebug(void)
    1) 这条线偏离水平的角度 -> 转车
    2) 中间圆的圆心 y = PLACE_TARGET_Y(250) -> 左右横移（离车距离）
    3) 中间圆的圆心 x = PLACE_TARGET_X(330) -> 前后移动（沿排方向）
-   返回 1 = 对位完成（或超时/次数到上限，继续走流程） */
+   对位完成后执行 s_place_ring2_actions[] 放置到圆环 2；
+   返回 1 = 对位+放置动作完成（或超时/次数到上限，直接结束） */
 static void Place_Reset(void)
 {
     s_place_started    = 0U;
@@ -2103,6 +2110,11 @@ static void Place_Reset(void)
     s_place_last_turn  = 0.0f;
     s_place_still_init = 0U;
     s_place_still_tick = 0U;
+    s_place_phase      = 0U;
+    s_place_act_idx    = 0U;
+    s_place_act_busy   = 0U;
+    s_place_act_axis   = 0U;
+    s_place_act_tick   = 0U;
 }
 
 /* 画面停稳判断：三个圆的坐标连续 PLACE_STILL_MS 变化都不超过 PLACE_STILL_PX 才算稳。
@@ -2172,7 +2184,65 @@ static void Place_SendDebug(float ang, s32 yerr, s32 xerr, u8 mv)
     MaixCAM_SendString(buf);
 }
 
-static u8 Place_Task(void)
+/* ---------- 放置动作执行（粗加工区对位完成之后） ---------- */
+/* 放置到圆环 2 的动作表；圆环 1、3 以后再加各自的表。 */
+static const SeqAction_t s_place_ring2_actions[] =
+{
+    { ACT_SERVO2,   GRAB_SERVO2_INIT_DEG }, /* 1. 2号舵机回到上电角度 */
+    { ACT_STEPPER2, 0.6f },                 /* 2. 步进2 +0.6 圈 */
+    { ACT_SERVO1,   242.0f },               /* 3. 1号舵机 -> 242° */
+    { ACT_STEPPER1, -1.1f },                /* 4. 步进1 -1.1 圈 */
+    { ACT_SERVO3,   0.0f },                 /* 5. 3号舵机 -> 0° */
+    { ACT_STEPPER1, 1.1f },                 /* 6. 步进1 +1.1 圈 */
+    { ACT_STEPPER2, -0.6f },                /* 7. 步进2 -0.6 圈 */
+    { ACT_SERVO1,   70.0f },                /* 8. 1号舵机 -> 70° */
+    { ACT_STEPPER1, -2.0f },                /* 9. 步进1 -2.0 圈 */
+    { ACT_SERVO3,   20.0f },                /* 10. 3号舵机 -> 20° */
+    { ACT_STEPPER1, 2.0f },                 /* 11. 步进1 +2.0 圈 */
+};
+#define PLACE_RING2_ACTION_COUNT  ((u8)(sizeof(s_place_ring2_actions) / sizeof(s_place_ring2_actions[0])))
+
+/* 执行一条放置动作：步进等转完，舵机等 PLACE_SERVO_GAP_MS */
+static void Place_DoAction(const SeqParams_t *p, const SeqAction_t *a)
+{
+    u8 kind;
+
+    kind = a->kind;
+    KeySeq_DoAction(p, a);
+
+    s_place_act_tick = Tick_Get();
+    s_place_act_busy = 1U;
+
+    if (kind == ACT_STEPPER1)
+    {
+        s_place_act_axis = 1U;
+    }
+    else if (kind == ACT_STEPPER2)
+    {
+        s_place_act_axis = 2U;
+    }
+    else
+    {
+        s_place_act_axis = 0U;      /* 舵机：等固定间隙 */
+    }
+}
+
+/* 上一条放置动作是否还在进行 */
+static u8 Place_WaitBusy(void)
+{
+    if (s_place_act_axis == 1U)
+    {
+        return (Stepper_IsBusy(STEPPER_AXIS_1) != 0U) ? 1U : 0U;
+    }
+    if (s_place_act_axis == 2U)
+    {
+        return (Stepper_IsBusy(STEPPER_AXIS_2) != 0U) ? 1U : 0U;
+    }
+
+    return (Tick_Elapsed(s_place_act_tick) < PLACE_SERVO_GAP_MS) ? 1U : 0U;
+}
+
+static u8 Place_Task(const SeqParams_t *p)
 {
     s16 cx[3];
     s16 cy[3];
@@ -2183,6 +2253,10 @@ static u8 Place_Task(void)
     u8  side_ok;
     u8  pos_ok;
     u8  ang_ok;
+    u8  left_ok;
+    u8  mid_ok;
+    u8  right_ok;
+    s32 min_dx;
     s32 step;
     s16 spd;
     float ang;
@@ -2200,6 +2274,29 @@ static u8 Place_Task(void)
         s_place_started    = 1U;
         s_place_start_tick = Tick_Get();
         s_place_frames     = MaixCAM_CircleFrames();
+        return 0U;
+    }
+
+
+    /* 对位完成之后：执行放置动作；动作全部跑完才返回 1 */
+    if (s_place_phase == 1U)
+    {
+        if (s_place_act_busy != 0U)
+        {
+            if (Place_WaitBusy() != 0U)
+            {
+                return 0U;
+            }
+            s_place_act_busy = 0U;
+        }
+
+        if (s_place_act_idx >= PLACE_RING2_ACTION_COUNT)
+        {
+            return 1U;              /* 放置动作全部完成 */
+        }
+
+        Place_DoAction(p, &s_place_ring2_actions[s_place_act_idx]);
+        s_place_act_idx++;
         return 0U;
     }
 
@@ -2226,24 +2323,48 @@ static u8 Place_Task(void)
         return 0U;
     }
 
-    /* 中间的圆（圆2）给位置，两边的圆给水平角；缺哪个就跳过哪一项 */
-    side_ok = (((cx[0] != 30000) && (cy[0] != 30000)) &&
-               ((cx[2] != 30000) && (cy[2] != 30000))) ? 1U : 0U;
+    /* 三个圆任意两个有效就能算水平角：优先左右（基线最长），
+       左右缺一个时用中间+剩下那一边，避免一个圆短暂出画面就永远判不了角度 */
+    left_ok  = (((cx[0] != 30000) && (cy[0] != 30000))) ? 1U : 0U;
+    mid_ok   = (((cx[1] != 30000) && (cy[1] != 30000))) ? 1U : 0U;
+    right_ok = (((cx[2] != 30000) && (cy[2] != 30000))) ? 1U : 0U;
 
     yerr = (s32)cy[1] - PLACE_TARGET_Y; /* 中间圆的圆心 y：离车距离 */
     xerr = (s32)cx[1] - PLACE_TARGET_X; /* 中间圆的圆心 x：沿排方向的位置 */
 
-    ang = 0.0f;
+    side_ok = 0U;
+    min_dx  = 60;
+    ang     = 0.0f;
+
+    if ((left_ok != 0U) && (right_ok != 0U))
+    {
+        dx   = (s32)cx[2] - (s32)cx[0];
+        tilt = (s32)cy[2] - (s32)cy[0];
+        side_ok = 1U;
+    }
+    else if ((left_ok != 0U) && (mid_ok != 0U))
+    {
+        dx   = (s32)cx[1] - (s32)cx[0];
+        tilt = (s32)cy[1] - (s32)cy[0];
+        min_dx  = 40;
+        side_ok = 1U;
+    }
+    else if ((mid_ok != 0U) && (right_ok != 0U))
+    {
+        dx   = (s32)cx[2] - (s32)cx[1];
+        tilt = (s32)cy[2] - (s32)cy[1];
+        min_dx  = 40;
+        side_ok = 1U;
+    }
+
     if (side_ok != 0U)
     {
-        dx = (s32)cx[2] - (s32)cx[0];
-        if (Demo_Abs(dx) < 60)
+        if (Demo_Abs(dx) < min_dx)
         {
             side_ok = 0U;               /* 两个点没沿水平排开，角度不可信 */
         }
         else
         {
-            tilt = (s32)cy[2] - (s32)cy[0];     /* 两边圆下边的 y 差：0 = 水平 */
             ang = ((float)tilt / (float)dx) * 57.29578f;
             if (ang > 45.0f)
             {
@@ -2273,7 +2394,12 @@ static u8 Place_Task(void)
        否则会在“斜着”的状态下直接结束（原来的 bug） */
     if ((pos_ok != 0U) && (ang_ok != 0U))
     {
-        return 1U;                      /* 线水平、距离和位置都到位 */
+        /* 对位完成：转入放置动作，动作跑完才返回 1 */
+        s_place_phase    = 1U;
+        s_place_act_idx  = 0U;
+        s_place_act_busy = 0U;
+        s_place_act_axis = 0U;
+        return 0U;
     }
 
     if (Tick_Elapsed(s_place_start_tick) >= PLACE_TOTAL_TIMEOUT_MS)
@@ -2652,12 +2778,12 @@ int main(void)
                     s_ring_tick  = Tick_Get();
                 }
 
-                if (Place_Task() != 0U)
+                if (Place_Task(&seq) != 0U)
                 {
                     MaixCAM_SendString("RING_OFF\n");
                     s_ring_mode = 0U;
 
-                    /* 粗加工区对位完成：停在原地，不再执行后面的
+                    /* 粗加工区对位+放置完成：停在原地，不再执行后面的
                        取料 / 暂存 / 回启停区，方便现场单独调对位 */
                     Place_Reset();
                     Nav_Stop();

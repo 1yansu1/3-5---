@@ -106,9 +106,137 @@ def _pack3(boxes):
     return out
 
 
+def _box_cx(b):
+    return b[0] + b[2] / 2.0
+
+
+def _box_cy(b):
+    return b[1] + b[3] / 2.0
+
+
+def _assign_boxes_to_slots(boxes):
+    """把这一帧检到的圆放进固定的左/中/右三个槽位。
+
+    以前是直接把按 x 排好的框压成 3 个位置：只要中间圆漏检，
+    右边的圆就会顶到“中间”槽位，STM32 会把右边的圆当中心去纠，
+    越纠越偏；等三个圆再出现，坐标和之前对不上，就容易一直对不准。
+
+    这里优先按上一次的左/中/右位置就近匹配；两个框时再看间距和
+    画面中心判断缺的是哪一个。左右都在、中间缺时，用两边圆心
+    的中点补出中间（三个圆等距），这样短时漏检不会让对位中断。
+    """
+    global ring_slot_x
+
+    slots = [None, None, None]
+    if not boxes:
+        return slots
+
+    bs = sorted(boxes[:3], key=_box_cx)
+    cs = [_box_cx(b) for b in bs]
+
+    # 三个都在：直接按 x 从左到右，顺便刷新历史位置
+    if len(bs) >= 3:
+        for i in range(3):
+            slots[i] = bs[i]
+            ring_slot_x[i] = cs[i]
+        return slots
+
+    # 两个框分别在画面左右两侧，并且中心距离至少 300 像素：
+    # 才认为是左圆 + 右圆、中间漏检。距离不够时可能是左+中或中+右，
+    # 不能硬补中点，交给下面的历史位置匹配。
+    if ((len(bs) == 2) and
+            (cs[0] < (img_w / 2.0 - 80.0)) and
+            (cs[1] > (img_w / 2.0 + 80.0)) and
+            ((cs[1] - cs[0]) >= RING_LR_MIN_PX)):
+        slots[0] = bs[0]
+        slots[2] = bs[1]
+        ring_slot_x[0] = cs[0]
+        ring_slot_x[2] = cs[1]
+        mx = (cs[0] + cs[1]) / 2.0
+        my = (_box_cy(bs[0]) + _box_cy(bs[1])) / 2.0
+        w = (bs[0][2] + bs[1][2]) / 2.0
+        h = (bs[0][3] + bs[1][3]) / 2.0
+        slots[1] = (int(mx - w / 2.0), int(my - h / 2.0), int(w), int(h))
+        ring_slot_x[1] = mx
+        return slots
+
+    # 先按历史槽位就近匹配
+    known = [i for i in range(3) if ring_slot_x[i] is not None]
+    used_b = [False] * len(bs)
+    if known:
+        pairs = []
+        for bi, c in enumerate(cs):
+            for si in known:
+                pairs.append((abs(c - ring_slot_x[si]), bi, si))
+        pairs.sort(key=lambda p: p[0])
+        for d, bi, si in pairs:
+            if used_b[bi] or (slots[si] is not None):
+                continue
+            if d <= RING_SLOT_GATE_PX:
+                slots[si] = bs[bi]
+                used_b[bi] = True
+
+    rest = [bi for bi in range(len(bs)) if not used_b[bi]]
+    free = [si for si in range(3) if slots[si] is None]
+
+    # 两个都没匹配上：按间距判断是不是左右两边；否则按画面中心判断相邻的是哪两个
+    if (len(rest) == 2) and (len(free) == 2):
+        bi0, bi1 = rest[0], rest[1]
+        b0, b1 = bs[bi0], bs[bi1]
+        c0, c1 = cs[bi0], cs[bi1]
+        mid = img_w / 2.0
+
+        if (c1 - c0) >= RING_LR_MIN_PX:
+            slots[0], slots[2] = b0, b1       # 左 + 右，中间漏检
+        elif c1 < (mid - 40.0):
+            slots[0], slots[1] = b0, b1       # 左 + 中
+        elif c0 > (mid + 40.0):
+            slots[1], slots[2] = b0, b1       # 中 + 右
+        elif abs(c0 - mid) <= abs(c1 - mid):
+            slots[0], slots[1] = b0, b1
+        else:
+            slots[1], slots[2] = b0, b1
+        rest = []
+
+    # 只剩一个框：按画面中心猜它是左/中/右
+    for bi in rest:
+        if not free:
+            break
+        b = bs[bi]
+        c = cs[bi]
+        if len(free) == 3:
+            if abs(c - img_w / 2.0) <= 100.0:
+                si = 1
+            elif c < img_w / 2.0:
+                si = 0
+            else:
+                si = 2
+        else:
+            si = free[0]
+        slots[si] = b
+        free.remove(si)
+
+    # 刷新这次真正分配到的槽位的历史位置
+    for si in range(3):
+        if slots[si] is not None:
+            ring_slot_x[si] = _box_cx(slots[si])
+
+    # 左右都在、中间缺：三个圆等距，用两边中点补中间
+    if (slots[1] is None) and (slots[0] is not None) and (slots[2] is not None):
+        mx = (_box_cx(slots[0]) + _box_cx(slots[2])) / 2.0
+        my = (_box_cy(slots[0]) + _box_cy(slots[2])) / 2.0
+        w = (slots[0][2] + slots[2][2]) / 2.0
+        h = (slots[0][3] + slots[2][3]) / 2.0
+        slots[1] = (int(mx - w / 2.0), int(my - h / 2.0), int(w), int(h))
+        ring_slot_x[1] = mx
+
+    return slots
+
+
+
 def find_yolo_circles(objs, labels):
     """YOLO 找圆（不看数字类别）。
-    返回 [(x,y,w,h) 或 None] × 3，按 x 从左到右。"""
+    返回 [(x,y,w,h) 或 None] × 3，固定为左/中/右三个槽位。"""
     boxes = []
     for obj in objs:
         if labels[obj.class_id][:2] in RING_LABELS:
@@ -143,8 +271,7 @@ def find_yolo_circles(objs, labels):
         rings.sort(key=lambda o: o[2] * o[3], reverse=True)
         rings = rings[:3]
 
-    rings.sort(key=lambda o: o[0] + o[2] / 2.0)
-    return _pack3(rings)
+    return _assign_boxes_to_slots(rings)
 
 
 _blob_err_shown = False
@@ -152,7 +279,7 @@ _blob_err_shown = False
 
 def find_blob_rings(img):
     """不靠模型：白底黑圆环用黑色阈值直接找团块，取最大的三个方框。
-    返回 [(x,y,w,h) 或 None] × 3，按 x 从左到右。"""
+    返回 [(x,y,w,h) 或 None] × 3，固定为左/中/右三个槽位。"""
     global _blob_err_shown
     try:
         blobs = img.find_blobs(RING_THRESH,
@@ -188,8 +315,7 @@ def find_blob_rings(img):
         if areas[2] > areas[0] * 2.5:
             return [None, None, None]
 
-    boxes.sort(key=lambda o: o[0] + o[2] / 2.0)
-    return _pack3(boxes)
+    return _assign_boxes_to_slots(boxes)
 
 
 # ==================== 三个圆的稳定性 ====================
@@ -203,6 +329,8 @@ RING_HOLD_FRAMES   = 3      # 某个圆短暂丢检时保持上一帧坐标的�
 RING_REJECT_FRAMES = 3      # 连续这么多帧都在门限外，才认为真的移动了，跟过去
 RING_BLOB_INTERVAL_MS = 200  # 黑圆环团块兜底最多 5Hz：to_rgb + find_blobs 很吃 CPU，不能每帧跑
 RING_BLOB_ENABLE = True      # False = 关掉黑色团块兜底，只用 YOLO 找圆（怀疑摄像头带不动时对比用）
+RING_SLOT_GATE_PX = 160    # 已知槽位匹配门限：圆移动超过它就不按历史位置硬套
+RING_LR_MIN_PX    = 300.0  # 左右两个圆中心距至少 300 像素，才判定为“左+右、中间漏检”
 last_blob_ms   = 0.0
 last_rings_blob = [None, None, None]
 
@@ -211,10 +339,11 @@ ring_miss       = [0, 0, 0]
 ring_out        = [0, 0, 0]            # 连续离群帧数
 ring_src_cur    = 'Y'                   # 'Y' = YOLO，'B' = 黑圆环团块
 ring_src_streak = 0
+ring_slot_x     = [None, None, None]  # 左/中/右三个固定槽位上一次的圆心 x
 
 
 def ring_reset():
-    global ring_sm, ring_miss, ring_out, ring_src_cur, ring_src_streak, last_blob_ms, last_rings_blob
+    global ring_sm, ring_miss, ring_out, ring_src_cur, ring_src_streak, last_blob_ms, last_rings_blob, ring_slot_x
     ring_sm = [None, None, None]
     ring_miss = [0, 0, 0]
     ring_out = [0, 0, 0]
