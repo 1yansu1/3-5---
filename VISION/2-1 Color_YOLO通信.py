@@ -6,7 +6,7 @@ YOLO 颜色/物料检测 + 目标筛选 + 串口发送（比赛用）
 "该找的那几个在不在、模型有没有漏看"。
 
 每帧把本轮目标里置信度最高的那个框的中心坐标，通过 UART4(A21/A22) 发给 STM32：
-    检测到   ->  "320,240\n"
+    检测到   ->  "320,220\n"
     没检测到 ->  "0,0\n"
 接线：A21(UART4_TX) -> STM32 PD9(USART3_RX)，A22(UART4_RX) <- PD8(USART3_TX)，
 GND 必须共地。STM32 那边的解析在 HARDWARE/USART/maixcam.c。
@@ -40,8 +40,12 @@ UART_BAUD   = 115200            # 必须和 STM32 的 MAIXCAM_BAUD 一致
 
 # 发送间隔(ms)。0 = 每帧都发；STM32 处理不过来就调大（50 = 最快 20 次/秒）。
 # 坐标本来就是"最新一帧"的，降低频率不影响对位。
-SEND_INTERVAL_MS = 50      # 每 50ms 发一次坐标（约 20Hz）；0 = 每帧都发，太快会给串口压力
-RING_SEND_INTERVAL_MS = 100  # 圆环 C 行单独限速：100ms 一次（10Hz），别和物料坐标一起狂发
+SEND_INTERVAL_MS = 50      # 目标在动时每 50ms 发一次坐标（约 20Hz）
+SEND_IDLE_INTERVAL_MS = 200  # 目标静止时降到 5Hz，减少串口发送
+RING_SEND_INTERVAL_MS = 100  # 圆环 C 行变化时 10Hz
+RING_IDLE_INTERVAL_MS = 200  # 圆环坐标没变化时 5Hz
+SEND_CHANGE_PX = 3         # 坐标变化超过这么多像素才算“动了”，立刻按 20Hz 发
+UART_TX_ENABLE = True      # False = 完全不发串口，用来判断摄像头卡死是不是串口引起的
 
 # -------------------- 只认指定的物料 --------------------
 # 比赛给的识别串填这里，例如 "231"：识别顺序就是 2 -> 3 -> 1。
@@ -57,12 +61,12 @@ NON_TARGET_THICK = 2     # 灰框线宽，比目标框细，一眼区分
 
 # 粗加工区放置对位：找画面里的三个圆
 # 两套检测，哪套认出得多就用哪套：
-#   1) YOLO：模型里 7_one_01 / 8_two_02 / 9_there_03 三类，不看是哪个类别，
+#   1) YOLO：模型里 class6 / class7 / class8 三类，不看是哪个类别，
 #      只要给了框就当成"一个圆"（模型经常把数字认错，但框还在）。
 #   2) 黑圆环团块：白底黑圆环，直接用黑色阈值 find_blobs 找（完全不依赖模型）。
 # 场上三个圆固定左中右排，按画面 x 排序：左边=1、中间=2、右边=3。
 # 每帧一行 "Cx1,y1,x2,y2,x3,y3"；缺的发 CIRCLE_MISS。
-RING_LABELS = ('7_', '8_', '9_')
+RING_CLASS_IDS = (6, 7, 8)  # 新模型：圆环 1/2/3 = class6/class7/class8（按 class_id 判断，不看标签名）
 RING_YOLO_CONF = 0.60    # 圆环只认高置信度框：物料可以用 0.40 兜底，圆不要，否则切线乱跳
 CIRCLE_MISS = 30000      # 没找到圆时的占位值（坐标是绝对像素，640x480 不会到 3 万）
 
@@ -114,6 +118,15 @@ def _box_cy(b):
     return b[1] + b[3] / 2.0
 
 
+def _lr_too_close(slots):
+    """1、3 号圆中心距小于 RING_LR_MIN_PX：多半是同一个圆被认成两个，按误识别处理。"""
+    if (slots[0] is None) or (slots[2] is None):
+        return False
+    dx = _box_cx(slots[2]) - _box_cx(slots[0])
+    dy = _box_cy(slots[2]) - _box_cy(slots[0])
+    return (dx * dx + dy * dy) < (RING_LR_MIN_PX * RING_LR_MIN_PX)
+
+
 def _assign_boxes_to_slots(boxes):
     """把这一帧检到的圆放进固定的左/中/右三个槽位。
 
@@ -139,6 +152,12 @@ def _assign_boxes_to_slots(boxes):
         for i in range(3):
             slots[i] = bs[i]
             ring_slot_x[i] = cs[i]
+        # 1、3 号圆隔得远；中心距不够多半是同一个圆被认成两个
+        if _lr_too_close(slots):
+            slots[0] = None
+            slots[2] = None
+            ring_slot_x[0] = None
+            ring_slot_x[2] = None
         return slots
 
     # 两个框分别在画面左右两侧，并且中心距离至少 300 像素：
@@ -221,6 +240,13 @@ def _assign_boxes_to_slots(boxes):
         if slots[si] is not None:
             ring_slot_x[si] = _box_cx(slots[si])
 
+    # 左右两个圆中心距太小：按误识别处理，丢掉左右两个槽
+    if _lr_too_close(slots):
+        slots[0] = None
+        slots[2] = None
+        ring_slot_x[0] = None
+        ring_slot_x[2] = None
+
     # 左右都在、中间缺：三个圆等距，用两边中点补中间
     if (slots[1] is None) and (slots[0] is not None) and (slots[2] is not None):
         mx = (_box_cx(slots[0]) + _box_cx(slots[2])) / 2.0
@@ -234,44 +260,49 @@ def _assign_boxes_to_slots(boxes):
 
 
 
-def find_yolo_circles(objs, labels):
-    """YOLO 找圆（不看数字类别）。
-    返回 [(x,y,w,h) 或 None] × 3，固定为左/中/右三个槽位。"""
-    boxes = []
+def find_yolo_circles(objs):
+    """YOLO 圆环按 class_id 直接归位：class6/7/8 -> 左/中/右。
+
+    不再按 x 排序。原来中间环漏检时，右边的环会被顶到中间槽，
+    STM32 就会拿错坐标去对位，误差一直很大。
+    返回 [(x,y,w,h) 或 None] 固定 3 个位置。
+    """
+    slots = [None, None, None]
+
     for obj in objs:
-        if labels[obj.class_id][:2] in RING_LABELS:
-            if obj.score < RING_YOLO_CONF:
-                continue                          # 圆环不用低置信度框，避免切线上下跳
-            if (obj.w >= 8) and (obj.h >= 8):     # 只丢掉明显是噪点的框
-                boxes.append((int(obj.x), int(obj.y), int(obj.w), int(obj.h)))
+        if obj.class_id not in RING_CLASS_IDS:
+            continue
+        if obj.score < RING_YOLO_CONF:
+            continue
+        if (obj.w < 8) or (obj.h < 8):
+            continue
 
-    # 同一个圆的多个同心框（大框套小框、中心重合）按中心归组
-    groups = []
-    for b in boxes:
-        bcx = b[0] + b[2] / 2.0
-        bcy = b[1] + b[3] / 2.0
-        hit = None
-        for g in groups:
-            gx = sum(o[0] + o[2] / 2.0 for o in g) / len(g)
-            gy = sum(o[1] + o[3] / 2.0 for o in g) / len(g)
-            tol = 0.4 * min(b[2], min(o[2] for o in g))
-            if (abs(bcx - gx) < tol) and (abs(bcy - gy) < tol):
-                hit = g
-                break
-        if hit is None:
-            groups.append([b])
-        else:
-            hit.append(b)
+        si = RING_CLASS_IDS.index(obj.class_id)
+        b = (int(obj.x), int(obj.y), int(obj.w), int(obj.h))
+        if (slots[si] is None) or ((b[2] * b[3]) > (slots[si][2] * slots[si][3])):
+            slots[si] = b
 
-    # 每个圆取面积最大的框（最外圈）
-    rings = [max(g, key=lambda o: o[2] * o[3]) for g in groups]
+    for i in range(3):
+        if slots[i] is not None:
+            ring_slot_x[i] = _box_cx(slots[i])
 
-    # 误检太多：先按面积取最大的三个，再按 x 排
-    if len(rings) > 3:
-        rings.sort(key=lambda o: o[2] * o[3], reverse=True)
-        rings = rings[:3]
+    # 1、3 号圆中心距不够：同一个圆被认成 class6/class8 两个框，左右丢掉
+    if _lr_too_close(slots):
+        slots[0] = None
+        slots[2] = None
+        ring_slot_x[0] = None
+        ring_slot_x[2] = None
 
-    return _assign_boxes_to_slots(rings)
+    # 中间 class7 漏检时，用左右两个圆的中点补中间
+    if (slots[1] is None) and (slots[0] is not None) and (slots[2] is not None):
+        mx = (_box_cx(slots[0]) + _box_cx(slots[2])) / 2.0
+        my = (_box_cy(slots[0]) + _box_cy(slots[2])) / 2.0
+        w = (slots[0][2] + slots[2][2]) / 2.0
+        h = (slots[0][3] + slots[2][3]) / 2.0
+        slots[1] = (int(mx - w / 2.0), int(my - h / 2.0), int(w), int(h))
+        ring_slot_x[1] = mx
+
+    return slots
 
 
 _blob_err_shown = False
@@ -323,14 +354,18 @@ def find_blob_rings(img):
 # 三个绿框会整体跳一下；这里让检测源连续多帧更好才切换。
 # 圆心再做一阶低通，短暂丢检保持几帧，粗加工区对位会稳很多。
 RING_SWITCH_FRAMES = 5      # 另一套检测连续这么多帧更好才切换过去
-RING_SMOOTH_ALPHA  = 0.50   # 圆心坐标低通：新值权重
-RING_GATE_PX       = 45     # 圆心单帧位移超过它先当离群点，不要直接跟
-RING_HOLD_FRAMES   = 3      # 某个圆短暂丢检时保持上一帧坐标的帧数
-RING_REJECT_FRAMES = 3      # 连续这么多帧都在门限外，才认为真的移动了，跟过去
+RING_SMOOTH_ALPHA  = 0.80   # 圆环坐标平滑权重，调大响应快，避免对位时用旧坐标
+RING_GATE_PX       = 120    # 车在动时圆环位移会超过 45 像素，放宽到 120
+RING_HOLD_FRAMES   = 2      # 某帧圆环缺失时最多保持 2 帧
+RING_REJECT_FRAMES = 2      # 跳变超门限最多拒绝 2 帧
 RING_BLOB_INTERVAL_MS = 200  # 黑圆环团块兜底最多 5Hz：to_rgb + find_blobs 很吃 CPU，不能每帧跑
 RING_BLOB_ENABLE = True      # False = 关掉黑色团块兜底，只用 YOLO 找圆（怀疑摄像头带不动时对比用）
 RING_SLOT_GATE_PX = 160    # 已知槽位匹配门限：圆移动超过它就不按历史位置硬套
-RING_LR_MIN_PX    = 300.0  # 左右两个圆中心距至少 300 像素，才判定为“左+右、中间漏检”
+RING_LR_MIN_PX    = 500.0  # 1、3 号圆中心距至少 500 像素；小于它按误识别丢掉左右
+
+# 对位目标：与 STM32 的 PLACE_TARGET_X/Y 保持一致（中间圆环应压到画面这个点）
+RING_ALIGN_TX = 340
+RING_ALIGN_TY = 230
 last_blob_ms   = 0.0
 last_rings_blob = [None, None, None]
 
@@ -435,9 +470,7 @@ ring_mode = False
 def match_prefix(label):
     """对位阶段（align_mode）所有物料都算目标；否则只认当前这一轮的数字。
     标签形如 1_red / 2_yellow，开头"数字_"就是物料编号。
-    粗加工区的三个圆（7/8/9）永远不算物料，免得被当成抓取对位目标。"""
-    if label[:2] in RING_LABELS:
-        return None
+    粗加工区的三个圆（class6/7/8）在调用前已经按 class_id 跳过。"""
     if align_mode:               # 对位阶段：全都认
         return label[:2]
     if not TARGET_DIGITS:        # 没填目标 = 全都认
@@ -446,7 +479,22 @@ def match_prefix(label):
     return prefix if label.startswith(prefix) else None
 
 
-detector = nn.YOLO11(model="/root/yolo11/color_shuzi_YOLO_2/model_10384.mud", dual_buff = True)
+def keep_best_per_class(objs):
+    """同一类别只保留置信度最高的一个框。
+
+    模型对同一个物块偶尔会吐出多个同类框（框套框、重复检测），
+    以前会全部画出来、再按离画面中心挑一个。现在先按 class_id 去重，
+    每个类型最多留一个，保留 score 最高的那个。
+    """
+    best = {}
+    for obj in objs:
+        old = best.get(obj.class_id)
+        if (old is None) or (obj.score > old.score):
+            best[obj.class_id] = obj
+    return list(best.values())
+
+
+detector = nn.YOLO11(model="/root/yolo11/color_shuzi_YOLO_4/model_11589.mud", dual_buff = True)
 
 # 启动先把模型里的类别打出来，标签名和 TARGETS 对不上时一眼能看出来
 print(f"模型类别({len(detector.labels)}): {', '.join(detector.labels)}")
@@ -484,6 +532,8 @@ except Exception as e:
     print("  检查 A21/A22 是否被别的功能占用；识别照常，只是不发坐标")
 
 last_send_ms = 0.0      # 上次发送时刻(ms)，配合 SEND_INTERVAL_MS 限速
+last_tx_xy = None       # 上次发出去的物料坐标 (x,y)
+last_tx_c  = None       # 上次发出去的圆环 6 个坐标
 last_tx_str = "TX:--" if uart_ok else "TX:INIT FAIL"   # 画在屏幕上方便对拍
 
 rx_buf = b""            # STM32 发来的字节先攒在这里，凑够一行再解析
@@ -492,7 +542,7 @@ last_rx_str = "--"      # 最近收到的一整行，画在屏幕上
 
 def uart_write(s):
     """串口写失败不要崩掉整个视觉程序，打印一次继续跑。"""
-    if serial is None:
+    if (serial is None) or (not UART_TX_ENABLE):
         return
     try:
         serial.write_str(s)
@@ -626,6 +676,8 @@ while not app.need_exit():
     # 不再像以前那样 0.6 跑一遍、没目标再用 0.35 跑一遍并画 "LOW" 框。
     # 同一个物块只会画一个框，不会正常框和 LOW 框来回跳。
     objs = detector.detect(img, conf_th = DETECT_CONF_LOW, iou_th = 0.45)
+    # 每个类型只留置信度最高的一个框，避免同一个物块/圆环重复画框、来回跳
+    objs = keep_best_per_class(objs)
     seen = set()   # 这一帧看到了哪几个目标前缀，用来在左上角提示"要的物料是不是都在画面里"
     best_hi = None     # 高置信度里选出的目标
     best_hi_key = None
@@ -644,7 +696,7 @@ while not app.need_exit():
         try:
             # 不看数字类别，只看"这是不是一个圆"，按 x 排序：左=1、中=2、右=3。
             # 缺哪个就发 30000（STM32 那边中间圆有效才做位置对位，两边圆有效才做水平对位）。
-            rings_yolo = find_yolo_circles(objs, detector.labels)
+            rings_yolo = find_yolo_circles(objs)
             n_yolo = sum(1 for b in rings_yolo if b is not None)
 
             # YOLO 没认全：用黑圆环团块检测兜底（白底黑环，不经过模型）。
@@ -733,13 +785,38 @@ while not app.need_exit():
                               ring_pts[2][0], ring_pts[2][1],
                               color = image.COLOR_GREEN, thickness = 2)
             if ring_pts[1] is not None:
-                # 中间圆圆心画红十字：对好位时它应该压在 (330,250)（和 STM32 的 PLACE_TARGET_X/Y 一致）
+                # 中间圆圆心画红十字：对好位时它应该压在 (340,230)（和 STM32 的 PLACE_TARGET_X/Y 一致）
                 img.draw_line(ring_pts[1][0] - 9, ring_pts[1][1],
                               ring_pts[1][0] + 9, ring_pts[1][1],
                               color = image.COLOR_RED, thickness = 2)
                 img.draw_line(ring_pts[1][0], ring_pts[1][1] - 9,
                               ring_pts[1][0], ring_pts[1][1] + 9,
                               color = image.COLOR_RED, thickness = 2)
+                # 中间圆环实际坐标，直接显示在十字符号旁边，便于和 340,230 对比
+                c2x, c2y = ring_pts[1]
+                c2_txt = f'C2({c2x},{c2y})'
+                c2_w = len(c2_txt) * 10
+                tx2 = c2x + 12
+                if tx2 + c2_w > img_w:
+                    tx2 = c2x - 12 - c2_w
+                if tx2 < 0:
+                    tx2 = 0
+                ty2 = c2y - TEXT_H
+                if ty2 < 0:
+                    ty2 = c2y + 12
+                if ty2 > img_h - TEXT_H:
+                    ty2 = img_h - TEXT_H
+                draw_text(img, tx2, ty2, c2_txt, image.COLOR_RED)
+
+            # 蓝色十字 = 对位目标 (340,230)，红色十字 = 实际中间圆环中心
+            img.draw_line(RING_ALIGN_TX - 9, RING_ALIGN_TY,
+                          RING_ALIGN_TX + 9, RING_ALIGN_TY,
+                          color = image.COLOR_BLUE, thickness = 2)
+            img.draw_line(RING_ALIGN_TX, RING_ALIGN_TY - 9,
+                          RING_ALIGN_TX, RING_ALIGN_TY + 9,
+                          color = image.COLOR_BLUE, thickness = 2)
+            draw_text(img, RING_ALIGN_TX + 12, RING_ALIGN_TY - TEXT_H,
+                      f'T({RING_ALIGN_TX},{RING_ALIGN_TY})', image.COLOR_BLUE)
 
             # 屏幕左上角显示这一帧认到了哪几个圆（1/2/3，没认到显示 -），方便排查
             ring_txt = ''.join((str(i + 1) if ring_pts[i] is not None else '-')
@@ -753,8 +830,8 @@ while not app.need_exit():
             ring_src = '-'
     for obj in objs:
         label = detector.labels[obj.class_id]
-        # 三个圆上面已经单独画过了，这里跳过，否则灰框会盖住绿框
-        if label[:2] in RING_LABELS:
+        # 三个圆上面已经单独画过了，这里按 class_id 跳过，否则灰框会盖住绿框
+        if obj.class_id in RING_CLASS_IDS:
             continue
         hit = match_prefix(label)
 
@@ -835,19 +912,35 @@ while not app.need_exit():
 
     if serial is not None:
         now_ms = pytime.monotonic() * 1000.0
-        interval = RING_SEND_INTERVAL_MS if ring_mode else SEND_INTERVAL_MS
+
+        if ring_mode:
+            c_now = tuple(circle_vals)
+            changed = (c_now != last_tx_c)
+            interval = RING_SEND_INTERVAL_MS if changed else RING_IDLE_INTERVAL_MS
+        else:
+            if best is None:
+                changed = (last_tx_xy is not None)
+            else:
+                changed = ((last_tx_xy is None) or
+                           (abs(best[0] - last_tx_xy[0]) > SEND_CHANGE_PX) or
+                           (abs(best[1] - last_tx_xy[1]) > SEND_CHANGE_PX))
+            interval = SEND_INTERVAL_MS if changed else SEND_IDLE_INTERVAL_MS
+
         if interval <= 0 or now_ms - last_send_ms >= interval:
             last_send_ms = now_ms
             if ring_mode:
-                # 圆环对位：只发 C 行，10Hz，减少串口压力
+                # 圆环对位：只发 C 行；坐标变了 10Hz，没变 5Hz
                 uart_write("C%d,%d,%d,%d,%d,%d\n" % tuple(circle_vals))
+                last_tx_c = tuple(circle_vals)
                 last_tx_str = "TX:RING"
             else:
                 if best is None:
                     uart_write("0,0\n")
+                    last_tx_xy = None
                     last_tx_str = "TX:0,0 (no target)"
                 else:
                     uart_write(f"{best[0]},{best[1]}\n")
+                    last_tx_xy = (best[0], best[1])
                     last_tx_str = f"TX:{best[0]},{best[1]}"
 
     # 左上角：第一行帧数，第二行本轮目标和"已见"（核对是不是全在画面里了），
@@ -855,7 +948,7 @@ while not app.need_exit():
     # 都画在最后，有框压在左上角时也盖得住
     fps = time.fps()
     if SHOW_FPS:
-        draw_text(img, 2, 2, f'{fps:.1f}FPS f{frame_no}', image.COLOR_BLUE)
+        draw_text(img, 2, 2, f'{fps:.1f}FPS f{frame_no} {img_w}x{img_h}', image.COLOR_BLUE)
     if TARGETS.strip():     # 填了目标才画这行（空着 = 全部认，没什么好提示的）
         seen_txt = ' '.join(sorted(seen)) if seen else '无'
         mode_txt = 'ALL' if align_mode else current_digit
@@ -865,6 +958,10 @@ while not app.need_exit():
     draw_text(img, 2, 2 + 2 * TEXT_H, last_tx_str, image.COLOR_GREEN)
     draw_text(img, 2, 2 + 3 * TEXT_H, f'RX:{last_rx_str}', image.COLOR_GREEN)
     draw_text(img, 2, 2 + 4 * TEXT_H, f'圆{ring_src}:{ring_txt}', image.COLOR_GREEN)
+    if ring_mode and (ring_pts[1] is not None):
+        draw_text(img, 2, 2 + 5 * TEXT_H,
+                  f'C2 {ring_pts[1][0]},{ring_pts[1][1]}  d{ring_pts[1][0]-RING_ALIGN_TX},{ring_pts[1][1]-RING_ALIGN_TY}  T{RING_ALIGN_TX},{RING_ALIGN_TY}',
+                  image.COLOR_RED)
 
     disp.show(img)
     frame_no += 1

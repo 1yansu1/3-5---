@@ -90,6 +90,7 @@ static float s_turn_err_final  = 0.0f;      /* 上一次转弯相对指令角度的真实残差 
 static float s_yaw_rate        = 0.0f;      /* 滤波后的角速度，度/秒 */
 static u8    s_turn_settle    = 0U;   /* 0=正常，1=刹住等稳定，2=修正残留 */
 static u32   s_turn_settle_ms = 0U;   /* 开始刹住的时刻 */
+static float s_turn_cmd      = 0.0f;  /* 上一次输出的转弯差速，做加速斜坡用 */
 
 /* 编码器基准 / 轮速 */
 static s32   s_base_count[MOTOR_COUNT];     /* 动作开始时四个轮子的计数 */
@@ -312,6 +313,7 @@ static void CarPID_Output(float vx_mms, float vy_mms, float w_ccw_mms, float dt)
 /*===================== 收工 =====================*/
 static void CarPID_Finish(CarPIDState_t st)
 {
+    s_turn_cmd = 0.0f;
     Mecanum_Stop();
     s_state      = st;
     s_mode       = CAR_MODE_NONE;
@@ -361,6 +363,7 @@ static u8 CarPID_StartCommon(u8 mode)
     s_remain_yaw  = 0.0f;
     s_yaw_rate    = 0.0f;
     s_turn_settle = 0U;
+    s_turn_cmd    = 0.0f;
     s_turn_tol_use       = CAR_PID_TURN_TOL_DEG;
     s_turn_final_tol_use = CAR_PID_TURN_FINAL_TOL_DEG;
     s_turn_min_err_use   = CAR_PID_TURN_MIN_ERR_DEG;
@@ -560,6 +563,7 @@ static void CarPID_ControlDistance(float dt)
 static void CarPID_ControlTurn(float dt, float dt_rate)
 {
     float err;
+    float abs_err;
     float w_ccw;
     float raw_rate;
     float w_limit;
@@ -598,6 +602,7 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
     {
         if (Tick_Elapsed(s_turn_settle_ms) < CAR_PID_TURN_SETTLE_MS)
         {
+            s_turn_cmd = 0.0f;
             CarPID_Output(0.0f, 0.0f, 0.0f, dt);   /* 主动刹住 */
             return;
         }
@@ -619,6 +624,7 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
     {
         s_turn_settle    = 1U;
         s_turn_settle_ms = Tick_Get();
+        s_turn_cmd       = 0.0f;
         CarPID_Output(0.0f, 0.0f, 0.0f, dt);
         return;
     }
@@ -631,9 +637,32 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
         return;
     }
 
-    /* 进入目标附近后把差速限住，慢慢靠过去，减少惯性冲过头 */
-    w_limit = (CarPID_AbsF(err) <= CAR_PID_TURN_SLOW_DEG)
-            ? CAR_PID_TURN_SLOW_W : s_cruise;
+    /* 快到目标角度时提前按比例收速：
+       DECEL_DEG 以外全速，DECEL_DEG~SLOW_DEG 线性降到 SLOW_W，
+       SLOW_DEG 以内用 SLOW_W，最后 FINE_DEG 再用 FINE_W 慢慢靠，
+       避免高速转过头再往回修。 */
+    abs_err = CarPID_AbsF(err);
+
+    if (abs_err <= CAR_PID_TURN_FINE_DEG)
+    {
+        w_limit = CAR_PID_TURN_FINE_W;
+    }
+    else if (abs_err <= CAR_PID_TURN_SLOW_DEG)
+    {
+        w_limit = CAR_PID_TURN_SLOW_W;
+    }
+    else if ((abs_err < CAR_PID_TURN_DECEL_DEG) &&
+             (s_cruise > CAR_PID_TURN_SLOW_W))
+    {
+        w_limit = CAR_PID_TURN_SLOW_W +
+                  (s_cruise - CAR_PID_TURN_SLOW_W) *
+                  (abs_err - CAR_PID_TURN_SLOW_DEG) /
+                  (CAR_PID_TURN_DECEL_DEG - CAR_PID_TURN_SLOW_DEG);
+    }
+    else
+    {
+        w_limit = s_cruise;
+    }
 
     if (w_limit > s_cruise) { w_limit = s_cruise; }
 
@@ -651,6 +680,20 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
         if (w_ccw > w_limit)  { w_ccw = w_limit; }
         if (w_ccw < -w_limit) { w_ccw = -w_limit; }
     }
+
+    /* 差速指令做加速斜坡：起步时电流不会一下冲到最大，
+       避免转弯中途瞬间拉低电源导致二维码模块重启/车身抽一下。
+       只限制同方向加速；刹车和反向修正立即执行，不影响到位。 */
+    if ((CAR_PID_TURN_ACCEL_MM_S2 > 0.0f) &&
+        ((w_ccw * s_turn_cmd) >= 0.0f) &&
+        (CarPID_AbsF(w_ccw) > CarPID_AbsF(s_turn_cmd)))
+    {
+        float step = CAR_PID_TURN_ACCEL_MM_S2 * dt;
+
+        if (w_ccw > (s_turn_cmd + step)) { w_ccw = s_turn_cmd + step; }
+        if (w_ccw < (s_turn_cmd - step)) { w_ccw = s_turn_cmd - step; }
+    }
+    s_turn_cmd = w_ccw;
 
     CarPID_Output(0.0f, 0.0f, w_ccw, dt);
 }
@@ -939,7 +982,7 @@ u8 CarPID_StrafeDistance(s32 mm, s16 speed)
     return 1U;
 }
 
-u8 CarPID_TurnAngle(float yaw_deg, s16 speed)
+u8 CarPID_TurnAngleExtra(float yaw_deg, s16 speed, float extra_more_deg)
 {
     float mag;
     if (yaw_deg == 0.0f)
@@ -984,6 +1027,12 @@ u8 CarPID_TurnAngle(float yaw_deg, s16 speed)
         s_turn_trim_deg = (yaw_deg > 0.0f) ? (-CAR_PID_TURN_TRIM_DEG)
                                            : ( CAR_PID_TURN_TRIM_DEG);
     }
+    /* 本次转向额外补偿：正值 = 在转向方向上多转，负值 = 少转 */
+    if (extra_more_deg != 0.0f)
+    {
+        s_turn_trim_deg += (yaw_deg > 0.0f) ? extra_more_deg : (-extra_more_deg);
+    }
+
     s_turn_target_abs    = s_yaw_start + yaw_deg + s_turn_trim_deg;
     s_target_yaw_display = yaw_deg;
     s_remain_yaw         = yaw_deg;
@@ -998,6 +1047,12 @@ u8 CarPID_TurnAngle(float yaw_deg, s16 speed)
     PID_SetOutputLimit(&s_turn_pid, -s_cruise, s_cruise);
 
     return 1U;
+}
+
+/* 普通原地转：不带额外补偿 */
+u8 CarPID_TurnAngle(float yaw_deg, s16 speed)
+{
+    return CarPID_TurnAngleExtra(yaw_deg, speed, 0.0f);
 }
 
 /* 精细原地转：把到位容差收紧，1~2 度的小修正才真的会转。

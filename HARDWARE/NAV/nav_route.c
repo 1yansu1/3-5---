@@ -13,8 +13,8 @@
 #define NAV_START_CY            3U
 #define NAV_START_HEADING       180U
 
-#define NAV_LINE_SPEED          300     /* 直行速度 mm/s */
-#define NAV_TURN_SPEED          180     /* 原地转弯速度 mm/s */
+#define NAV_LINE_SPEED          420     /* 直行速度 mm/s */
+#define NAV_TURN_SPEED          280     /* 原地转弯速度 mm/s */
 
 /* 直线距离整体放大百分比：真车会打滑、实际走不到编码器算的距离，
    105 = 每段直线多走 5%。回启停区最后一段不加，免得顶墙。 */
@@ -22,15 +22,20 @@
 
 /* 起步先斜走一段（车头方向不变），然后照常走 A* 路线。
    NAV_START_DIAG_SIDE：0 = 车头左前方，1 = 车头右前方。 */
-#define NAV_DIAG_SPEED          250     /* 斜走速度 mm/s */
+#define NAV_DIAG_SPEED          350     /* 斜走速度 mm/s */
 #define NAV_START_DIAG_MM       250     /* 斜走距离 mm（落点格 40，二维码前不再向右挪） */
 #define NAV_START_DIAG_SIDE     0U      /* 0 = 车头左前（图左下） */
 #define NAV_TURN_TOL            2.0f    /* 差这么小就不再转 */
+
+/* 原料区抓完、第一次转向（通常是 90 度）单独补偿：
+   负值 = 少转，正值 = 多转；只影响离开原料区这一次，其他转弯不变。 */
+#define NAV_RAW_LEAVE_TRIM_DEG  (-1.2f)
 
 /* 每个点位默认停多久（ms）。原料区抓取 / 粗加工区对位会等动作完成，
    完成后 Nav_ActionDone() 跳过剩余等待；其余点位只按这个时间停车。 */
 #define NAV_ACTION_PAUSE_MS     4000U
 #define NAV_HOME_PAUSE_MS       2000U
+#define NAV_QR_WAIT_MS          4000U   /* 二维码位没扫到时最多等这么久，扫到立刻走 */
 
 /*============================ 路线 ============================*/
 typedef enum
@@ -62,7 +67,7 @@ typedef struct
 static const NavStop_t s_route[] =
 {
     /* cx  cy  heading  action                 pause */
-    { 40U, 25U,   0U,   NAV_ACT_QR,           NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},  /* 二维码板前，车头朝图右 */
+    { 40U, 25U,   0U,   NAV_ACT_QR,           1000U,   0,   0,   0,   0},  /* 二维码板前，车头朝图右 */
     { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, -20, 160,  80, -40},  /* 原料区，车头朝图右（左侧对着原料区）；向上少走 40mm，向左多走 50mm */
     { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},  /* 粗加工区，车头朝图左（左侧对着粗加工区）：放 3 个 */
     { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},  /* 原地取 3 个（同朝向） */
@@ -122,12 +127,15 @@ static u8  s_after_turn;
 static u32 s_pause_tick;
 static u8  s_action_wait = 0U;   /* 1 = 正在等外部动作（原料区抓取）完成 */
 static u8  s_action_skip = 0U;   /* 1 = 动作做完了，不用再等 pause_ms */
+static float s_turn_extra_deg = 0.0f;  /* 下一次 Nav_StartTurn 的额外补偿，度 */
+static u8  s_qr_ready = 0U;     /* 1 = 已收到二维码内容，二维码位不用等 */
 
 /*============================ 动作入口 ============================*/
 /* 原料区抓取：置 s_action_wait，main.c 每圈调 Grab_Task()；
    粗加工区放置对位：置 s_action_wait，main.c 每圈调 Place_Task()。
    两者完成后 main.c 调 Nav_ActionDone() 放行，跳过剩余 pause_ms。
-   扫码、粗加工区取料、暂存区目前只靠 pause_ms 停车等待。 */
+   扫码位收到二维码后由 Nav_QrReady() 立刻放行，没扫到最多等 NAV_QR_WAIT_MS；
+   粗加工区取料、暂存区目前只靠 pause_ms 停车等待。 */
 static void Nav_ActionBegin(u8 action)
 {
     s_action_wait = 0U;
@@ -141,6 +149,12 @@ static void Nav_ActionBegin(u8 action)
 
     /* 粗加工区：等 main.c 里的三圆视觉对位做完再继续走 */
     if (action == NAV_ACT_PLACE_ROUGH)
+    {
+        s_action_wait = 1U;
+    }
+
+    /* 二维码位：等 main.c 的 QR_Task 扫到内容（Nav_QrReady）后立刻放行 */
+    if (action == NAV_ACT_QR)
     {
         s_action_wait = 1U;
     }
@@ -163,12 +177,29 @@ u8 Nav_ActionIsPlace(void)
     return (s_route[s_stop_idx].action == NAV_ACT_PLACE_ROUGH) ? 1U : 0U;
 }
 
+/* 1 = 当前停车动作是二维码扫描（main.c 据此不启动抓取） */
+u8 Nav_ActionIsQr(void)
+{
+    if ((s_action_wait == 0U) || (s_stop_idx >= NAV_STOP_COUNT))
+    {
+        return 0U;
+    }
+
+    return (s_route[s_stop_idx].action == NAV_ACT_QR) ? 1U : 0U;
+}
+
 /* main 通知：动作完成，可以继续走 */
 void Nav_ActionDone(void)
 {
     s_action_wait = 0U;
     s_action_skip = 1U;      /* 抓取已经用了时间，不再等 pause_ms */
     s_pause_tick  = Tick_Get();
+}
+
+/* main.c 收到二维码内容后调用：二维码位不用再等，立刻结束停站 */
+void Nav_QrReady(void)
+{
+    s_qr_ready = 1U;
 }
 
 /*============================ 小工具 ============================*/
@@ -259,6 +290,9 @@ static u8 Nav_BuildRuns(void)
 static void Nav_StartTurn(s16 target, u8 after)
 {
     s16 d;
+    float extra = s_turn_extra_deg;
+
+    s_turn_extra_deg = 0.0f;
 
     d = (s16)target - (s16)s_heading;
     while (d > 180)  { d -= 360; }
@@ -271,7 +305,7 @@ static void Nav_StartTurn(s16 target, u8 after)
         return;
     }
 
-    if (CarPID_TurnAngle((float)(-d), NAV_TURN_SPEED) == 0U)
+    if (CarPID_TurnAngleExtra((float)(-d), NAV_TURN_SPEED, extra) == 0U)
     {
         Nav_SetState(NAV_ST_ERROR);
         return;
@@ -480,6 +514,15 @@ void Nav_Task(void)
             else if (cs != CARPID_RUNNING)
             {
                 target = (s16)(s_runs[s_run_idx].dir * 90U);
+
+                /* 原料区抓完后的第一次转向单独补偿；其他转弯保持默认 */
+                s_turn_extra_deg = 0.0f;
+                if ((s_run_idx == 0U) && (s_stop_idx > 0U) &&
+                    (s_route[s_stop_idx - 1U].action == NAV_ACT_PICK_RAW))
+                {
+                    s_turn_extra_deg = NAV_RAW_LEAVE_TRIM_DEG;
+                }
+
                 Nav_StartTurn(target, NAV_ST_DRIVE);
             }
             break;
@@ -567,6 +610,18 @@ void Nav_Task(void)
             break;
 
         case NAV_ST_PAUSE:
+            /* 二维码位：扫到就立刻走；一直没扫到最多等 NAV_QR_WAIT_MS */
+            if ((s_stop_idx < NAV_STOP_COUNT) &&
+                (s_route[s_stop_idx].action == NAV_ACT_QR))
+            {
+                if ((s_qr_ready != 0U) ||
+                    (Tick_Elapsed(s_pause_tick) >= NAV_QR_WAIT_MS))
+                {
+                    s_action_wait = 0U;
+                    s_action_skip = 1U;
+                }
+            }
+
             if (s_action_wait != 0U)
             {
                 break;              /* 等抓取动作完成 */

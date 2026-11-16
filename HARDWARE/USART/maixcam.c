@@ -123,13 +123,14 @@ static u8 MaixCAM_ParseCircles(const char *line, s16 *xs, s16 *ys)
         {
             return 0U;
         }
-        if (i < 3U)
+        /* 视觉发的是 x1,y1,x2,y2,x3,y3 交错格式，不是 x1,x2,x3,y1,y2,y3 */
+        if ((i & 1U) == 0U)
         {
-            xs[i] = v;
+            xs[i / 2U] = v;
         }
         else
         {
-            ys[i - 3U] = v;
+            ys[i / 2U] = v;
         }
 
         if (i < 5U)
