@@ -41,7 +41,8 @@ UART_BAUD   = 115200            # 必须和 STM32 的 MAIXCAM_BAUD 一致
 # 发送间隔(ms)。0 = 每帧都发；STM32 处理不过来就调大（50 = 最快 20 次/秒）。
 # 坐标本来就是"最新一帧"的，降低频率不影响对位。
 SEND_INTERVAL_MS = 50      # 目标在动时每 50ms 发一次坐标（约 20Hz）
-SEND_IDLE_INTERVAL_MS = 200  # 目标静止时降到 5Hz，减少串口发送
+SEND_IDLE_INTERVAL_MS = 100  # 目标静止时 10Hz：抓取前停稳判断需要新帧，太慢会错过转台停位
+SEND_ALIGN_IDLE_INTERVAL_MS = 50  # ALL 对位期间坐标没变也按 20Hz 发：STM32 停稳判断需要新帧，慢了会拖长 ALL->GO
 RING_SEND_INTERVAL_MS = 100  # 圆环 C 行变化时 10Hz
 RING_IDLE_INTERVAL_MS = 200  # 圆环坐标没变化时 5Hz
 SEND_CHANGE_PX = 3         # 坐标变化超过这么多像素才算“动了”，立刻按 20Hz 发
@@ -859,7 +860,12 @@ while not app.need_exit():
         is_high = obj.score >= DETECT_CONF_HIGH
 
         if align_mode:
-            key = (cx - img_w // 2) ** 2 + (cy - img_h // 2) ** 2
+            # 对位要的是停料点那个物料：转盘上离车最近的在画面最下边，
+            # 另外两个（转盘 120° 的另两个角度）在画面上方，所以越靠下越优先。
+            # 当前颜色只作为同一高度时的兜底，避免车一动选到别的颜色来回跳。
+            key = (img_h - cy) * 10
+            if TARGET_DIGITS and (not label.startswith(f'{current_digit}_')):
+                key += 1
             if is_high:
                 better = (best_hi_key is None) or (key < best_hi_key)
             else:
@@ -924,7 +930,7 @@ while not app.need_exit():
                 changed = ((last_tx_xy is None) or
                            (abs(best[0] - last_tx_xy[0]) > SEND_CHANGE_PX) or
                            (abs(best[1] - last_tx_xy[1]) > SEND_CHANGE_PX))
-            interval = SEND_INTERVAL_MS if changed else SEND_IDLE_INTERVAL_MS
+            interval = SEND_INTERVAL_MS if changed else (SEND_ALIGN_IDLE_INTERVAL_MS if align_mode else SEND_IDLE_INTERVAL_MS)
 
         if interval <= 0 or now_ms - last_send_ms >= interval:
             last_send_ms = now_ms
