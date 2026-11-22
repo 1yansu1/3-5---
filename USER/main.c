@@ -139,7 +139,7 @@ const u8    g_stepper_auto_correct  = STEPPER_AUTO_CORRECT;
 /* 视觉触发窗口：MaixCAM 目标中心进入这个范围才算到位
    （640x480 画面像素，原点在左上角） */
 #define VISION_TARGET_X         320      /* 目标中心 X：画面正中 */
-#define VISION_TARGET_Y         240      /* 目标中心 Y：画面正中 */
+#define VISION_TARGET_Y         250      /* 目标中心 Y：画面正中 */
 #define VISION_TOL_X            15       /* X 允许误差 ±15 像素 */
 #define VISION_TOL_Y            10       /* Y 允许误差 ±10 像素 */
 
@@ -1300,8 +1300,8 @@ static u8 KeySeq_Task(const SeqParams_t *p,
 #define GRAB_ALIGN_LOST_TOL    30      /* 丢目标时，最后一次误差小于它就算对准 */
 #define GRAB_ALIGN_LOST_MS     1500U   /* 丢目标超过这么久：不再等，直接抓 */
 #define GRAB_LOST_GRAB_ENABLE   0       /* 1 = 丢目标超时后按最后坐标盲抓（原逻辑）；0 = 一直等目标回来 */
-#define GRAB_ARRIVE_TOL_PX     15      /* 水平方向：物块回到对位记录点 ±15 像素内、停稳才开抓 */
-#define GRAB_ARRIVE_TOL_Y_PX   10      /* 竖直方向：物块回到对位记录点 ±10 像素内、停稳才开抓 */
+#define GRAB_ARRIVE_TOL_PX     10      /* 水平方向：物块回到对位记录点 ±15 像素内、停稳才开抓 */
+#define GRAB_ARRIVE_TOL_Y_PX    5      /* 竖直方向：物块回到对位记录点 ±10 像素内、停稳才开抓 */
 #define GRAB_ARRIVE_TOL_SOFT_PX   35   /* 宽松抓取窗口：紧窗口进不去时用 */
 #define GRAB_ARRIVE_TOL_SOFT_Y_PX 28
 #define GRAB_SOFT_GRAB_MS         700U /* 在宽松窗口稳定这么久还进不去紧窗口，就按宽松的抓 */
@@ -1316,14 +1316,14 @@ static u8 KeySeq_Task(const SeqParams_t *p,
 
 /* ---------- 粗加工区放置对位：三个带数字的圆（左=1，中=2，右=3） ---------- */
 #define PLACE_TARGET_X          340     /* 圆环对位目标 x（画面中心） */
-#define PLACE_TARGET_Y          230     /* 圆环对位目标 y */
+#define PLACE_TARGET_Y          250     /* 圆环对位目标 y */
 #define PLACE_TOL_PX            2       /* x/y 对准允许误差，±2 像素内算到位 */
 #define PLACE_TILT_TOL_DEG      1.2f    /* 三圆连线水平角容差，放宽避免一直转 */
 #define PLACE_MM_PER_PX         0.30f   /* 像素 -> 毫米，先保守，避免一次走过头 */
 #define PLACE_MM_PER_PX_X       0.50f   /* 水平方向（x）单独给大一点，纠正更灵敏 */
 #define PLACE_STEP_MAX_MM_X     30      /* 水平方向单次最大步长 mm */
 #define PLACE_STEP_MAX_MM       20      /* 单次平移最大步长 mm，限制过冲 */
-#define PLACE_STEP_MIN_MM       1       /* 单次平移最小步长 mm */
+#define PLACE_STEP_MIN_MM       2       /* 单次平移最小步长 mm */
 #define PLACE_SPEED             100     /* 平移速度 mm/s */
 #define PLACE_SPEED_MIN         50      /* 小步时最低速度 mm/s */
 #define PLACE_TURN_GAIN         1.0f    /* 图像倾角 -> 车转角度的增益 */
@@ -1403,6 +1403,7 @@ typedef enum
     GRAB_IDLE = 0,
     GRAB_SETUP_STEP,
     GRAB_SETUP_STEP2,
+    GRAB_SETUP_STEP2B,      /* 第二次原料区：只补一步 2 号步进 +2.0 圈 */
     GRAB_SETUP_SERVO3,
     GRAB_SETUP_SERVO,
     GRAB_ARM_SETTLE,
@@ -1478,6 +1479,11 @@ static u8  s_place_act_busy;   /* 1 = 上一条放置动作还没完成 */
 static u8  s_place_act_axis;   /* 1/2 = 步进轴，0 = 舵机 */
 static u8  s_place_seq_idx;    /* 0..2 = 放置，3..5 = 回收 */
 static u8  s_place_round;      /* 0 = 第一轮放置，1 = 第二轮放置 */
+static u8  s_place_skip_recover; /* 1 = 只放不收（暂存区） */
+static float s_place_yaw;          /* 对位完成时的车头角度 */
+static u8  s_place_yaw_ok;         /* 1 = 角度已经记录 */
+static u8  s_place_tb_started;     /* 1 = 回正动作已经启动 */
+static u8  s_place_turning_back;   /* 1 = 机械臂做完，正在把车头转回去 */
 static u32 s_place_act_tick;   /* 舵机动作开始时刻 */
 static s32 s_align_prev_err;    /* 上一次修正前的误差 */
 static u8  s_align_have_prev;   /* 1 = 有上一次误差记录 */
@@ -2009,7 +2015,9 @@ static u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
             s_still_frame = MaixCAM_FrameCount();
             s_still_confirmed = 0U;
             s_align_moves = 0U;
-            s_grab_state  = GRAB_SETUP_STEP;
+            /* 第二次到原料区：机械臂在上次暂存区放置完已经摆成抓取前姿态，
+               跳过第 1~4 条初始化动作，直接进入视觉对位 */
+            s_grab_state  = (s_grab_count >= 2U) ? GRAB_SETUP_STEP2B : GRAB_SETUP_STEP;
             break;
 
         case GRAB_SETUP_STEP:
@@ -2033,6 +2041,24 @@ static u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
             {
                 s_grab_busy  = 0U;
                 s_grab_state = GRAB_SETUP_SERVO3;
+            }
+            break;
+
+        case GRAB_SETUP_STEP2B:
+            /* 第二次到原料区：机械臂姿态已经就位，只补一步 2 号步进正转 2.0 圈，
+               转完直接进入视觉对位 */
+            if (s_grab_busy == 0U)
+            {
+                SeqAction_t act2;
+
+                act2.kind  = ACT_STEPPER2;
+                act2.value = +2.0f;
+                Grab_DoAction(p, &act2);
+            }
+            else if (Grab_WaitBusy() == 0U)
+            {
+                s_grab_busy  = 0U;
+                s_grab_state = GRAB_ALIGN;
             }
             break;
 
@@ -2333,6 +2359,7 @@ static void Grab_ShowDebug(void)
     {
         case GRAB_SETUP_STEP:  gs = "SET1"; break;
         case GRAB_SETUP_STEP2: gs = "SET2"; break;
+        case GRAB_SETUP_STEP2B: gs = "S2B "; break;
         case GRAB_SETUP_SERVO3: gs = "SET3"; break;
         case GRAB_SETUP_SERVO: gs = "SET4"; break;
         case GRAB_ARM_SETTLE:  gs = "ARM "; break;
@@ -2424,6 +2451,8 @@ static void Place_Reset(void)
     s_place_seq_idx = 0U;
     s_place_act_axis   = 0U;
     s_place_act_tick   = 0U;
+    s_place_tb_started   = 0U;
+    s_place_turning_back = 0U;
 }
 
 /* 画面停稳判断：三个圆的坐标连续 PLACE_STILL_MS 变化都不超过 PLACE_STILL_PX 才算稳。
@@ -2591,6 +2620,7 @@ static const SeqAction_t s_place_ring3_actions[] =
     { ACT_STEPPER1, 3.28f },                /* 11. 步进1 +3.28 圈 */
     { ACT_STEPPER2, -2.0f },                /* 12. 步进2 -2.0 圈 */
 };
+
 #define PLACE_RING3_ACTION_COUNT  ((u8)(sizeof(s_place_ring3_actions) / sizeof(s_place_ring3_actions[0])))
 
 /* 圆环2的回收动作；2号舵机角度由 s_place_order[] 中的位置覆盖 */
@@ -2605,7 +2635,7 @@ static const SeqAction_t s_place_recover_ring2_actions[] =
     { ACT_STEPPER1, -1.1f },                /* 7. 步进1 -1.1 圈 */
     { ACT_SERVO3,   40.0f },                /* 8. 3号舵机 -> 40° */
     { ACT_STEPPER1, 1.1f },                 /* 9. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   70.0f },                /* 10. 1号舵机 -> 70° */
+//   { ACT_SERVO1,   70.0f },                /* 10. 1号舵机 -> 70° */
 };
 #define PLACE_RECOVER_RING2_ACTION_COUNT  ((u8)(sizeof(s_place_recover_ring2_actions) / sizeof(s_place_recover_ring2_actions[0])))
 
@@ -2623,7 +2653,7 @@ static const SeqAction_t s_place_recover_ring1_actions[] =
     { ACT_STEPPER1, -1.1f },                /* 9. 步进1 -1.1 圈 */
     { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
     { ACT_STEPPER1, 1.1f },                 /* 11. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   70.0f },                /* 12. 1号舵机 -> 70° */
+//    { ACT_SERVO1,   70.0f },                /* 12. 1号舵机 -> 70° */
 };
 #define PLACE_RECOVER_RING1_ACTION_COUNT  ((u8)(sizeof(s_place_recover_ring1_actions) / sizeof(s_place_recover_ring1_actions[0])))
 
@@ -2641,7 +2671,7 @@ static const SeqAction_t s_place_recover_ring3_actions[] =
     { ACT_STEPPER1, -1.1f },                /* 9. 步进1 -1.1 圈 */
     { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
     { ACT_STEPPER1, 1.1f },                 /* 11. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   70.0f },                /* 12. 1号舵机 -> 70° */
+//    { ACT_SERVO1,   70.0f },                /* 12. 1号舵机 -> 70° */
 };
 #define PLACE_RECOVER_RING3_ACTION_COUNT  ((u8)(sizeof(s_place_recover_ring3_actions) / sizeof(s_place_recover_ring3_actions[0])))
 
@@ -2753,6 +2783,46 @@ static u8 Place_RunRecoverRing3Actions(const SeqParams_t *p)
 }
 
 
+/* 机械臂动作做完以后，把车头转回对位完成时记下的角度。
+   返回 1 = 已经到位（或不用转），0 = 还在转 */
+static u8 Place_TurnBack(void)
+{
+    float delta;
+
+    if (s_place_yaw_ok == 0U)
+    {
+        return 1U;
+    }
+
+    if (s_place_tb_started == 0U)
+    {
+        delta = s_place_yaw - CarPID_GetYaw();
+        while (delta > 180.0f)  { delta -= 360.0f; }
+        while (delta < -180.0f) { delta += 360.0f; }
+
+        if ((delta <= GRAB_RETURN_TOL_DEG) && (delta >= -GRAB_RETURN_TOL_DEG))
+        {
+            return 1U;              /* 没偏，不用转 */
+        }
+
+        if (CarPID_TurnAngleFine(delta, GRAB_RETURN_SPEED) == 0U)
+        {
+            return 1U;              /* IMU 没准备好，转不了，别卡死 */
+        }
+
+        s_place_tb_started = 1U;
+        return 0U;
+    }
+
+    if (CarPID_GetState() == CARPID_RUNNING)
+    {
+        return 0U;
+    }
+
+    s_place_tb_started = 0U;
+    return 1U;
+}
+
 static u8 Place_Task(const SeqParams_t *p)
 {
     s16 cx[3];
@@ -2769,6 +2839,7 @@ static u8 Place_Task(const SeqParams_t *p)
     u8  right_ok;
     s32 min_dx;
     s32 step;
+    s32 cmd;
     s16 spd;
     float ang;
     float aerr;
@@ -2783,6 +2854,7 @@ static u8 Place_Task(const SeqParams_t *p)
     {
         Place_LoadQR(s_place_round);
         Place_Reset();
+        s_place_yaw_ok     = 0U;   /* 上一个站点记的角度作废，别拿去回正 */
         s_place_started    = 1U;
         s_place_start_tick = Tick_Get();
         s_place_frames     = MaixCAM_CircleFrames();
@@ -2798,7 +2870,9 @@ static u8 Place_Task(const SeqParams_t *p)
         u8 ring;
         u8 ri;
 
-        if (s_place_seq_idx >= (2U * PLACE_ORDER_COUNT))
+        if (s_place_seq_idx >= ((s_place_skip_recover != 0U)
+                                ? PLACE_ORDER_COUNT
+                                : (2U * PLACE_ORDER_COUNT)))
         {
             if (s_place_round < 1U)
             {
@@ -2971,6 +3045,10 @@ static u8 Place_Task(const SeqParams_t *p)
 
     if ((pos_ok != 0U) && (ang_ok != 0U))
     {
+        /* 纠正完成：以这一刻的车头为基准。机械臂动作期间车基本不动，
+           所以正常情况下回正量接近 0，不会出现莫名其妙的转向。 */
+        s_place_yaw    = CarPID_GetYaw();
+        s_place_yaw_ok = 1U;
         /* 对位完成：转入放置动作，动作跑完才返回 1 */
         s_place_phase    = 1U;
         s_place_act_idx  = 0U;
@@ -3097,8 +3175,11 @@ static u8 Place_Task(const SeqParams_t *p)
             spd = (s16)(PLACE_SPEED_MIN + step * 2);
             if (spd > (s16)PLACE_SPEED) { spd = (s16)PLACE_SPEED; }
 
+            /* CarPID 距离环剩 CAR_PID_STOP_MM(5mm) 就判定到位，指令要先补上这 5mm，
+               否则误差只有几个像素（<5mm）时，小步长会被直接判到位，车根本不动。 */
+            cmd = step + (s32)CAR_PID_STOP_MM;
             (void)CarPID_StrafeDistance(
-                ((yerr < 0) ? -step : step) * (s32)s_place_y_dir, spd);
+                ((yerr < 0) ? -cmd : cmd) * (s32)s_place_y_dir, spd);
             s_place_last_step = step;
             s_place_last_axis = 2U;
         }
@@ -3149,8 +3230,9 @@ static u8 Place_Task(const SeqParams_t *p)
             spd = (s16)(PLACE_SPEED_MIN + step * 2);
             if (spd > (s16)PLACE_SPEED) { spd = (s16)PLACE_SPEED; }
 
+            cmd = step + (s32)CAR_PID_STOP_MM;
             (void)CarPID_DriveDistance(
-                ((xerr < 0) ? -step : step) * (s32)s_place_x_dir, spd);
+                ((xerr < 0) ? -cmd : cmd) * (s32)s_place_x_dir, spd);
             s_place_last_step = step;
             s_place_last_axis = 3U;
         }
@@ -3506,6 +3588,18 @@ int main(void)
         {
             if (Nav_ActionIsPlace() != 0U)
             {
+                if (s_place_turning_back != 0U)
+                {
+                    /* 机械臂动作已经做完，把车头转回对位完成时记下的角度 */
+                    if (Place_TurnBack() != 0U)
+                    {
+                        s_place_turning_back = 0U;
+                        s_place_yaw_ok       = 0U;
+                        Nav_ActionDone();
+                    }
+                }
+                else
+                {
                 /* 只有到粗加工区才让摄像头找三个圆；
                    原料区抓物料时圆检测完全关掉，不占算力也不画多余的框 */
                 if ((s_ring_mode == 0U) || (Tick_Elapsed(s_ring_tick) >= 2000U))
@@ -3515,15 +3609,41 @@ int main(void)
                     s_ring_tick  = Tick_Get();
                 }
 
+                s_place_skip_recover = Nav_ActionIsStore();  /* 暂存区只放不收 */
                 if (Place_Task(&seq) != 0U)
                 {
                     MaixCAM_SendString("RING_OFF\n");
                     s_ring_mode = 0U;
 
-                    /* 粗加工区对位+放置完成：停在原地，不再执行后面的
-                       取料 / 暂存 / 回启停区，方便现场单独调对位 */
+                    if (Nav_ActionIsStore() == 0U)
+                    {
+                        /* 粗加工区：放完+回收完，1 号舵机回 70 度、3 号舵机到 90 度再走 */
+                        Servo_SetAngle(SERVO_1, 70.0f);
+                        Servo_SetAngle(SERVO_3, 90.0f);
+                    }
+                    else
+                    {
+                        /* 暂存区：把机械臂摆回抓取前姿态（1 号 70、3 号 90、
+                           2 号上电角），第二次到原料区就能跳过初始化直接对位 */
+                        Servo_SetAngle(SERVO_1, 70.0f);
+                        Servo_SetAngle(SERVO_3, 90.0f);
+                        Servo_SetAngle(SERVO_2, GRAB_SERVO2_INIT_DEG);
+                        s_servo2_deg       = GRAB_SERVO2_INIT_DEG;
+                        s_servo2_deg_valid = 0U;   /* 相对角度从 37 重新算 */
+                    }
+
+                    /* 对位+放置完成后继续沿路线走（取料 / 暂存区 / 回启停区） */
                     Place_Reset();
-                    Nav_Stop();
+                    if (Nav_ActionIsStore() != 0U)
+                    {
+                        s_place_turning_back = 1U;   /* 暂存区：先回正车头再走 */
+                    }
+                    else
+                    {
+                        /* 粗加工区：不回正，直接按当前车头走，后面导航自己转 90 度 */
+                        Nav_ActionDone();
+                    }
+                }
                 }
             }
             else if (Nav_ActionIsQr() != 0U)

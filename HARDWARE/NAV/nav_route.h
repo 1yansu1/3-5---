@@ -27,6 +27,7 @@ u8   Nav_IsRunning(void);   /* 1 = 正在跑路线 */
 u8   Nav_ActionBusy(void);  /* 1 = 正在等抓取动作完成 */
 u8   Nav_ActionIsPlace(void); /* 1 = 当前在等粗加工区的三圆视觉对位 */
 u8   Nav_ActionIsQr(void);    /* 1 = 当前在等二维码扫描，不启动抓取 */
+u8   Nav_ActionIsStore(void); /* 1 = 当前是暂存区放置（只放不收） */
 void Nav_ActionDone(void);  /* 抓取完成，通知导航继续走 */
 void Nav_QrReady(void);     /* 已收到二维码：二维码位立刻放行 */
 

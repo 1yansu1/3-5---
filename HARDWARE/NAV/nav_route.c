@@ -29,7 +29,7 @@
 
 /* 原料区抓完、第一次转向（通常是 90 度）单独补偿：
    负值 = 少转，正值 = 多转；只影响离开原料区这一次，其他转弯不变。 */
-#define NAV_RAW_LEAVE_TRIM_DEG  (-3.0f)
+#define NAV_RAW_LEAVE_TRIM_DEG  (0.0f)
 
 /* 每个点位默认停多久（ms）。原料区抓取 / 粗加工区对位会等动作完成，
    完成后 Nav_ActionDone() 跳过剩余等待；其余点位只按这个时间停车。 */
@@ -69,13 +69,13 @@ static const NavStop_t s_route[] =
     /* cx  cy  heading  action                 pause */
     { 40U, 25U,   0U,   NAV_ACT_QR,           1000U,   0,   0,   0,   0},  /* 二维码板前，车头朝图右 */
     { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, -20, 160,  80, -40},  /* 原料区，车头朝图右（左侧对着原料区）；向上少走 40mm，向左多走 50mm */
-    { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},  /* 粗加工区，车头朝图左（左侧对着粗加工区）：放 3 个 */
-    { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},  /* 原地取 3 个（同朝向） */
-    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, 100,   0,  50,   0},  /* 暂存区，车头朝图左：放 3 个 */
+    { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,  80,   0,   0,   0},  /* 粗加工区，车头朝图左（左侧对着粗加工区）：放 3 个 */
+    { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                    0,   0,   0,   0},  /* 原地取 3 个（同朝向） */
+    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, 100,   0,  50,  80},  /* 暂存区，车头朝图左：放 3 个 */
     { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, -20, 160,  30,   0},  /* 第二批原料区 */
-    { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},
-    { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   NAV_ACTION_PAUSE_MS,   0,   0,   0,   0},
-    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, 100,   0,  50,   0},  /* 第二批码垛 */
+    { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,  80,   0,   0,   0},
+    { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                    0,   0,   0,   0},
+    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, 100,   0,  50,  80},  /* 第二批码垛 */
     { 44U,  3U, 180U,   NAV_ACT_HOME,         NAV_HOME_PAUSE_MS,     0,   0,   0,   0}     /* 回启停区 1 */
 };
 
@@ -148,7 +148,7 @@ static void Nav_ActionBegin(u8 action)
     }
 
     /* 粗加工区：等 main.c 里的三圆视觉对位做完再继续走 */
-    if (action == NAV_ACT_PLACE_ROUGH)
+    if ((action == NAV_ACT_PLACE_ROUGH) || (action == NAV_ACT_PLACE_STORE))
     {
         s_action_wait = 1U;
     }
@@ -174,7 +174,19 @@ u8 Nav_ActionIsPlace(void)
         return 0U;
     }
 
-    return (s_route[s_stop_idx].action == NAV_ACT_PLACE_ROUGH) ? 1U : 0U;
+    return ((s_route[s_stop_idx].action == NAV_ACT_PLACE_ROUGH) ||
+            (s_route[s_stop_idx].action == NAV_ACT_PLACE_STORE)) ? 1U : 0U;
+}
+
+/* 1 = 当前停车动作是暂存区放置（main.c 据此只放不收、也不再整定车头） */
+u8 Nav_ActionIsStore(void)
+{
+    if ((s_action_wait == 0U) || (s_stop_idx >= NAV_STOP_COUNT))
+    {
+        return 0U;
+    }
+
+    return (s_route[s_stop_idx].action == NAV_ACT_PLACE_STORE) ? 1U : 0U;
 }
 
 /* 1 = 当前停车动作是二维码扫描（main.c 据此不启动抓取） */
@@ -605,7 +617,19 @@ void Nav_Task(void)
         case NAV_ST_FACE:
             if (cs != CARPID_RUNNING)
             {
-                Nav_StartTurn(stop->heading, NAV_ST_PAUSE);
+                /* 暂存区：到位后不再整定车头，直接进入视觉对位 */
+                if (stop->action == NAV_ACT_PLACE_STORE)
+                {
+                    if (s_run_count > 0U)
+                    {
+                        s_heading = (s16)(s_runs[s_run_count - 1U].dir * 90U);
+                    }
+                    Nav_SetState(NAV_ST_PAUSE);
+                }
+                else
+                {
+                    Nav_StartTurn(stop->heading, NAV_ST_PAUSE);
+                }
             }
             break;
 
