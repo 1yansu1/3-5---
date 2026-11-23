@@ -127,7 +127,7 @@
 
 /*===================== 定角参数 =====================*/
 #define CAR_PID_TURN_TOL_DEG     2.0f     /* 角度误差小于它，且角速度够小，就算到位 */
-#define CAR_PID_TURN_RATE_TOL    4.0f    /* 到位判定的角速度阈值，度/秒 */
+#define CAR_PID_TURN_RATE_TOL    2.0f    /* 到位判定的角速度阈值，度/秒 */
 #define CAR_PID_TURN_SLOW_DEG    30.0f    /* 离目标这么近时 main.c 就别刷屏了 */
 #define CAR_PID_TURN_SLOW_W     80.0f   /* 目标 30 度内限速 mm/s，太小最后一段太慢 */
 #define CAR_PID_TURN_DECEL_DEG   70.0f   /* 离目标这么多度就开始按比例收速，提前减速防冲过头 */
@@ -135,8 +135,8 @@
 #define CAR_PID_TURN_FINE_W      60.0f   /* 最后 8 度的差速上限 mm/s（40 太小，静摩擦会停在半路） */
 #define CAR_PID_TURN_ACCEL_MM_S2 1200.0f  /* 转弯差速指令加速斜坡 mm/s^2；0 = 不限制 */
 #define CAR_PID_TURN_SETTLE_MS     300U   /* 到位后先主动刹住等这么久，再判断最终误差 */
-#define CAR_PID_TURN_FINAL_TOL_DEG 1.0f   /* 停稳后允许的最终误差 */
-#define CAR_PID_TURN_MIN_ERR_DEG 2.0f     /* 误差大于这个角度就保底给最小速度，防止卡住少转 */
+#define CAR_PID_TURN_FINAL_TOL_DEG 0.5f   /* 停稳后允许的最终误差 */
+#define CAR_PID_TURN_MIN_ERR_DEG 0.5f     /* 误差大于这个角度就保底给最小速度，防止卡住少转 */
 #define CAR_PID_TURN_MIN_W       40.0f    /* 上面那个最小差速，mm/s */
 
 /* 转弯补偿：每次转弯"提前"停下这么多度，用来抵消真车每次都多转一点。

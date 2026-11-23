@@ -1316,7 +1316,7 @@ static u8 KeySeq_Task(const SeqParams_t *p,
 
 /* ---------- 粗加工区放置对位：三个带数字的圆（左=1，中=2，右=3） ---------- */
 #define PLACE_TARGET_X          340     /* 圆环对位目标 x（画面中心） */
-#define PLACE_TARGET_Y          250     /* 圆环对位目标 y */
+#define PLACE_TARGET_Y          225     /* 圆环对位目标 y */
 #define PLACE_TOL_PX            2       /* x/y 对准允许误差，±2 像素内算到位 */
 #define PLACE_TILT_TOL_DEG      1.2f    /* 三圆连线水平角容差，放宽避免一直转 */
 #define PLACE_MM_PER_PX         0.30f   /* 像素 -> 毫米，先保守，避免一次走过头 */
@@ -1397,6 +1397,13 @@ static void Place_LoadQR(u8 round)
     }
 }
 #define GRAB_RETURN_TOL_DEG    0.5f    /* 偏差小于它就不转（度） */
+/* 抓完要不要"回正"。
+   回正是按抓取前记下的绝对 yaw 转回去的，但抓取原地静止十几秒，
+   这期间 IMU 的 yaw 会漂：车没动、读数变了，回正就真把车拧一个角度。
+   之后导航重新锚定，把被拧过的车头当成 0 度，后面的 90 度转弯和直行
+   就全都跟着偏，而且每次漂多少不一样，转出来忽多忽少。
+   抓取对位全程在锁车头（s_align_yaw），不回正也不会跑偏，所以默认关。 */
+#define GRAB_RETURN_ENABLE      1
 
 typedef enum
 {
@@ -1494,6 +1501,7 @@ static u32 s_arm_settle_tick;  /* 舵机动作完的稳定计时 */
 static float s_align_yaw;      /* 对位开始时记下的车头方向：整个过程不转向 */
 static float s_grab_yaw;          /* 抓取前记下的车头角度 */
 static u8    s_grab_yaw_ok;       /* 1 = 记下的角度有效 */
+static u8    s_grab_return_enable = GRAB_RETURN_ENABLE;  /* 回正开关（变量形式，避免编译器的不可达警告） */
 static u8    s_turn_back_started; /* 1 = 已经发了转回原角度的动作 */
 static u8    s_switch_armed;      /* 1 = 已收到 T，正在等下一个物块进画面 */
 static u32   s_switch_cmd_tick;  /* 001_OK/002_OK 重发计时，防丢 */
@@ -1931,6 +1939,11 @@ static void Grab_SendOrder(const char *order)
 static u8 Grab_TurnBack(void)
 {
     float delta;
+
+    if (s_grab_return_enable == 0U)
+    {
+        return 1U;                  /* 回正已关闭，见 GRAB_RETURN_ENABLE 说明 */
+    }
 
     if (s_grab_yaw_ok == 0U)
     {
@@ -3570,7 +3583,11 @@ int main(void)
         MaixCAM_Task();
         Nav_Task();
 
-        if ((Tick_Elapsed(last_ui) >= OLED_PERIOD_MS) && (CarPID_InSlowZone() == 0U))
+        /* 车还在动就不刷屏：整屏 I2C 要几十毫秒，正好卡在转弯/刹车中间，
+           这段时间轮子按上一次的速度跑，转出来的角度就忽多忽少。
+           停下来再刷，屏幕上的数反而好读。 */
+        if ((Tick_Elapsed(last_ui) >= OLED_PERIOD_MS) &&
+            (CarPID_GetState() != CARPID_RUNNING))
         {
             last_ui = Tick_Get();
             Nav_Show();
@@ -3656,6 +3673,24 @@ int main(void)
             }
         }
 
+        /* PE1：从启停区 2 出发。流程和启停区 1 完全一样，
+           只有起步位置和斜走方向不同，二维码之后走同一条路线。 */
+        if (KEY2_Scan() == KEY2_PRES)
+        {
+            if ((Nav_IsRunning() == 0U) &&
+                (CarPID_YawReady() != 0U) &&
+                (IMU_IsCalibrating() == 0U) &&
+                (CarPID_GetState() != CARPID_RUNNING))
+            {
+                Grab_Reset();
+                Place_Reset();
+                s_place_round = 0U;
+                Nav_SelectZone(NAV_ZONE_2);   /* PE1：从启停区 2 出发 */
+                Nav_Start();
+            }
+            Nav_Show();
+        }
+
         if (KEY_Scan(0) == WKUP_PRES)
         {
             if (Nav_IsRunning() != 0U)
@@ -3678,6 +3713,7 @@ int main(void)
                 Grab_Reset();   /* 新的一轮：抓取流程从头开始，顺序用第一批 */
                 Place_Reset();  /* 对位状态也从头开始 */
                 s_place_round = 0U;
+                Nav_SelectZone(NAV_ZONE_1);   /* K1：从启停区 1 出发 */
                 Nav_Start();
             }
 

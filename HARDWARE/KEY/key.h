@@ -25,6 +25,15 @@
 
 #define WKUP_PRES   1
 
+/* 启停区 2 的启动按键：PE1。
+   默认按“按键接 GND、内部上拉”处理（按下读到低电平）；
+   如果实际是接 3.3V、下拉，把 KEY2_ACTIVE_LOW 改成 0。 */
+#define KEY2_ACTIVE_LOW     1
+#define KEY2_PIN            GPIO_ReadInputDataBit(GPIOE, GPIO_Pin_1)
+#define KEY2_PRES           1
+
+u8 KEY2_Scan(void);     /* 消抖后按下沿返回 1，一次按下只返回一次 */
+
 void KEY_Init(void);	//IO初始化
 u8 KEY_Scan(u8);  		//按键扫描函数	
 

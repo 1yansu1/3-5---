@@ -27,6 +27,11 @@
 #define IMU_YAW_MAX_STEP_DEG    10.0f
 /* 连续这么多帧（约 100ms）都在跳，才认为模块真的重新解算了，接受新值。 */
 #define IMU_YAW_JUMP_CONFIRM    10U
+/* 车停着的时候一帧 yaw 根本不可能变 1.5 度：抓料时舵机/步进电机的干扰
+   会甩出“看着合理”的错误角度（比如一下子跳 8 度），按 10 度放过去，
+   回正就按这个假角度转，抓完那一下就会忽多忽少。停车时收紧到 1.5 度，
+   这种单帧假跳变要连续 10 帧都一致才会被接受。 */
+#define IMU_YAW_MAX_STEP_STILL_DEG  1.5f   /* 动态限幅的固定余量（度） */
 
 /* 上电静止校准参数（单片机侧软件补偿，不是模块自带的校准命令） */
 #define IMU_CALIB_MIN_CNT       50U     /* 至少采到这么多帧才认可结果 */
@@ -37,6 +42,9 @@
    再用 IMU_DRIFT_LPF 的慢速滤波更新估计，跟着零偏 / 温度变化走。 */
 #define IMU_DRIFT_WINDOW_MS     2000U
 #define IMU_DRIFT_LPF           0.3f
+/* 一帧 yaw 变化超过这个值就认为车真的在转（10ms 一帧，0.10 度约 10 度/秒）。
+   转弯时不做漂移补偿，否则补偿量会直接从转过的角度里被扣掉。 */
+#define IMU_DRIFT_SKIP_DEG      0.10f
 
 /*===================== SCL / SDA 操作 =====================*/
 /* 开漏输出：写 1 = 松开总线（靠上拉拉高），写 0 = 主动拉低 */
@@ -54,6 +62,7 @@ static u8 s_ready   = 0U;       /* 1 = 最近一次欧拉角读取成功 */
 static u8 s_fail    = 0U;       /* 连续读取失败次数 */
 static float s_last_yaw = 0.0f; /* 上一次有效的原始 yaw，用于跳变限幅 */
 static u8    s_yaw_jump = 0U;   /* 连续被跳变限幅丢掉的帧数 */
+static u32   s_last_ok_ms = 0U; /* 上一帧有效 yaw 的时间，动态限幅用 */
 
 /* 上电静止校准状态 */
 static u8    s_calib_state = 0U;   /* 0 = 等第一帧，1 = 采集中，2 = 校准完成 */
@@ -575,7 +584,15 @@ static void IMU_CalibUpdate(float d_yaw)
         return;
     }
 
-    s_yaw_corr += s_drift_dps * ((float)dt / 1000.0f);
+    /* 只有“这一帧基本没转”才累计漂移补偿。
+       转弯（包括转弯收尾）时按模块原始角度走，不扣补偿：
+       这份漂移率是长时间静止（原料区抓取、加工区放置）时学出来的，
+       那段时间机械臂/步进电机一直振动，学到的很可能不是真漂移。
+       扣错了，车实际转过的角度就会比指令多，而且每次多的量不一样。 */
+    if ((d_yaw <= IMU_DRIFT_SKIP_DEG) && (d_yaw >= -IMU_DRIFT_SKIP_DEG))
+    {
+        s_yaw_corr += s_drift_dps * ((float)dt / 1000.0f);
+    }
 
     if (s_stationary == 0U)
     {
@@ -627,6 +644,8 @@ void IMU_Task(void)
     static u32 last_probe = 0U;
     float euler[3];
     float d;
+    float step_limit;
+    u32   dt_ms;
 
     /* 上电时没探测到模块：每 500ms 再试一次，支持中途插上 */
     if (s_present == 0U)
@@ -694,7 +713,16 @@ void IMU_Task(void)
             while (d > 180.0f)  { d -= 360.0f; }
             while (d < -180.0f) { d += 360.0f; }
 
-            if ((d > IMU_YAW_MAX_STEP_DEG) || (d < -IMU_YAW_MAX_STEP_DEG))
+            /* 限幅按“距上一帧有效数据过了多久”算：车最快也就 300 度/秒，
+               再加 1.5 度余量。正常 10ms 一帧约 3 度，舵机/电机干扰甩出来的
+               单帧假跳变会被直接丢掉；主循环偶尔被拖长时限幅自动放宽，
+               不会把真的转动当成坏帧。 */
+            dt_ms = Tick_Elapsed(s_last_ok_ms);
+            if (dt_ms > 300U) { dt_ms = 300U; }
+            step_limit = 0.10f * (float)dt_ms + IMU_YAW_MAX_STEP_STILL_DEG;
+            if (step_limit > IMU_YAW_MAX_STEP_DEG) { step_limit = IMU_YAW_MAX_STEP_DEG; }
+
+            if ((d > step_limit) || (d < -step_limit))
             {
                 if (s_yaw_jump < 255U)
                 {
@@ -708,8 +736,9 @@ void IMU_Task(void)
             }
         }
 
-        s_yaw_jump = 0U;
-        s_last_yaw = euler[2];
+        s_yaw_jump   = 0U;
+        s_last_yaw   = euler[2];
+        s_last_ok_ms = Tick_Get();
 
         IMU_CalibUpdate(d);     /* 上电静止校准 + 慢漂移补偿量累计 */
 

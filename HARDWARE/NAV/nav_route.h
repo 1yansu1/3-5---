@@ -17,6 +17,12 @@
    如果实际摆放方向不同，改 nav_route.c 里的 NAV_START_HEADING。 */
 
 void Nav_Init(void);        /* 上电调一次：建图 */
+
+/* 启停区选择：默认启停区 1。要在 Nav_Start() 之前调用。
+   两个区的区别只有起步位置和斜走方向，二维码之后的路线完全一样。 */
+#define NAV_ZONE_1  1U
+#define NAV_ZONE_2  2U
+void Nav_SelectZone(u8 zone);
 void Nav_Start(void);       /* 从启停区 1 开始跑整条路线 */
 void Nav_Stop(void);        /* 中止并刹车 */
 void Nav_Task(void);        /* 主循环每圈调用 */

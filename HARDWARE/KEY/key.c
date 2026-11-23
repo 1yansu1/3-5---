@@ -23,6 +23,18 @@ void KEY_Init(void)
   GPIO_InitStructure.GPIO_PuPd = GPIO_PuPd_DOWN ;//下拉
   GPIO_Init(GPIOA, &GPIO_InitStructure);//初始化GPIOA0
 
+  /* 启停区 2 的启动按键 PE1（普通输入，按下有效） */
+  RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOE, ENABLE);
+  GPIO_InitStructure.GPIO_Pin = GPIO_Pin_1;
+  GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN;
+  GPIO_InitStructure.GPIO_Speed = GPIO_Speed_100MHz;
+#if (KEY2_ACTIVE_LOW != 0)
+  GPIO_InitStructure.GPIO_PuPd = GPIO_PuPd_UP;
+#else
+  GPIO_InitStructure.GPIO_PuPd = GPIO_PuPd_DOWN;
+#endif
+  GPIO_Init(GPIOE, &GPIO_InitStructure);
+
 
 } 
 //按键处理函数
@@ -131,22 +143,36 @@ u8 KEY_Scan(u8 mode)
 	return 0U;
 }
 
+/* PE1 启动键：20ms 消抖，按下的那一刻返回 1（只返回一次）。
+   和 PA0 的 K1 一样，不在这里做长按判断。 */
+u8 KEY2_Scan(void)
+{
+	static u8  stable    = 0U;      /* 消抖后电平：1 = 按下 */
+	static u8  raw_last  = 0U;
+	static u32 edge_tick = 0U;
+	u8 raw;
 
+#if (KEY2_ACTIVE_LOW != 0)
+	raw = (KEY2_PIN == Bit_RESET) ? 1U : 0U;
+#else
+	raw = (KEY2_PIN != Bit_RESET) ? 1U : 0U;
+#endif
 
+	if (raw != raw_last)
+	{
+		raw_last  = raw;
+		edge_tick = Tick_Get();
+		return 0U;
+	}
 
+	if ((raw != stable) && (Tick_Elapsed(edge_tick) >= KEY_DEBOUNCE_MS))
+	{
+		stable = raw;
+		if (stable == KEY2_PRES)
+		{
+			return 1U;
+		}
+	}
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+	return 0U;
+}

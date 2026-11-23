@@ -374,9 +374,16 @@ static u8 CarPID_StartCommon(u8 mode)
     s_cross_mm    = 0.0f;
 
     /* 有指定航向时，本段锁这个绝对角度（不是锁启动瞬间的车头） */
+    /* 预置航向只给直行/斜走/横移锁车头用。原地转弯不能用：
+       用了以后转弯起点就变成预置值而不是当前车头，
+       实际转出来的角度 = 指令角度 + (预置值 - 当前车头)，
+       每次差多少都不一样，正好是那种“一会儿多一会儿少”。 */
     if (s_next_yaw_valid != 0U)
     {
-        s_yaw_start      = s_next_yaw;
+        if (mode != CAR_MODE_TURN)
+        {
+            s_yaw_start = s_next_yaw;
+        }
         s_next_yaw_valid = 0U;
     }
 
