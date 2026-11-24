@@ -2618,7 +2618,7 @@ static const SeqAction_t s_place_ring1_actions[] =
     { ACT_STEPPER1, -1.1f },                /* 4. 步进1 -1.1 圈 */
     { ACT_SERVO3,   0.0f },                 /* 5. 3号舵机 -> 0° */
     { ACT_STEPPER1, 1.1f },                 /* 6. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   120.0f },                /* 7. 1号舵机 -> 120° */
+    { ACT_SERVO1,   117.0f },                /* 7. 1号舵机 -> 117° */
     { ACT_STEPPER2, 1.1f },                 /* 8. 步进2 +1.1 圈 */
     { ACT_STEPPER1, -3.28f },               /* 9. 步进1 -3.28 圈 */
     { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
@@ -2665,7 +2665,7 @@ static const SeqAction_t s_place_recover_ring2_actions[] =
 /* 圆环1的回收动作；2号舵机在放置角度基础上 */
 static const SeqAction_t s_place_recover_ring1_actions[] =
 {
-    { ACT_SERVO1,   120.0f },                /* 1. 1号舵机 -> 120° */
+    { ACT_SERVO1,   117.0f },                /* 1. 1号舵机 -> 117° */
     { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机 -> 上一次角度 +90°（按顺序覆盖） */
     { ACT_STEPPER2, 1.1f },                 /* 3. 步进2 +1.1 圈 */
     { ACT_STEPPER1, -3.28f },               /* 4. 步进1 -3.28 圈 */
@@ -3737,7 +3737,11 @@ int main(void)
         (void)KeySeq_Task;
         (void)actions;
         (void)action_count;
-        IMU_SetStationary((CarPID_GetState() == CARPID_RUNNING) ? 0U : 1U);
+        /* 抓取/放置动作进行中（机械臂在动、车在振）不算静止：
+           否则 yaw 漂移估计会被振动带偏，而这个估计正好用在抓完后那一脚转弯上。
+           动作做完会自动恢复更新，补偿本身一直照常累计。 */
+        IMU_SetStationary(((CarPID_GetState() == CARPID_RUNNING) ||
+                           (Nav_ActionBusy() != 0U)) ? 0U : 1U);
         continue;
 #else
 

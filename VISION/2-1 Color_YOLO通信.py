@@ -68,14 +68,24 @@ NON_TARGET_THICK = 2     # 灰框线宽，比目标框细，一眼区分
 # 场上三个圆固定左中右排，按画面 x 排序：左边=1、中间=2、右边=3。
 # 每帧一行 "Cx1,y1,x2,y2,x3,y3"；缺的发 CIRCLE_MISS。
 RING_CLASS_IDS = (6, 7, 8)  # 新模型：圆环 1/2/3 = class6/class7/class8（按 class_id 判断，不看标签名）
-RING_YOLO_CONF = 0.60    # 圆环只认高置信度框：物料可以用 0.40 兜底，圆不要，否则切线乱跳
+RING_YOLO_CONF = 0.50    # 圆环只认高置信度框：物料可以用 0.40 兜底，圆不要，否则切线乱跳
 CIRCLE_MISS = 30000      # 没找到圆时的占位值（坐标是绝对像素，640x480 不会到 3 万）
 
 # 黑圆环的 LAB 阈值：L 小 = 黑，A/B 接近中性（白底黑环实测可从这个范围开始微调）
-RING_THRESH    = [(0, 45, -25, 25, -25, 25)]
-RING_MIN_AREA  = 150     # 团块最小面积（像素），比这小的是噪点/数字笔画
+RING_THRESH    = [(0, 55, -25, 25, -25, 25)]
+RING_THRESH_WIDE = [(0, 75, -22, 22, -22, 22)]   # 暗光下黑环偏灰：第一次找不到时用这个再找一遍
+RING_MIN_AREA  = 120     # 团块最小面积（像素），比这小的是噪点/数字笔画
 RING_ASPECT_LO = 0.6     # 宽高比的上下限：圆环接近正方形（斜看是椭圆，放到 1.7）
 RING_ASPECT_HI = 1.7
+
+# 圆环框的尺寸/形状上限：光线暗的时候，车轮、阴影、整片暗区也能满足
+# “黑色 + 面积够大 + 宽高比合适”，这里再按尺寸和实心程度筛一遍。
+RING_MAX_W      = 380     # 单个圆环框最大宽（像素）
+RING_MAX_H      = 380     # 单个圆环框最大高（像素）
+RING_MAX_AREA   = 150000   # 单个圆环框最大面积（像素^2）
+RING_FILL_MAX   = 0.85    # 黑色团块填充率上限：圆环中间是空的，实心黑块/车轮接近 1.0
+RING_BORDER_PX  = 3
+RING_MID_EDGE_PX= 40      # 中间圆的框心离画面左右边这么近就丢掉：多半是左右圆被误认成中间圆       # 框贴到画面边缘就丢掉：贴边大团块基本是整片暗区
 
 
 def to_rgb(img):
@@ -270,13 +280,41 @@ def find_yolo_circles(objs):
     """
     slots = [None, None, None]
 
-    for obj in objs:
+    # 同一个圆被模型认成两个类别（比如 class6+class7 套在同一个圆上）：
+    # 中心几乎重合的只留置信度最高的一个，否则左右槽会同时出现同一个圆
+    ring_objs = [o for o in objs
+                 if (o.class_id in RING_CLASS_IDS) and (o.score >= RING_YOLO_CONF)]
+    ring_objs.sort(key=lambda o: o.score, reverse=True)
+    uniq = []
+    for o in ring_objs:
+        ocx = o.x + o.w / 2.0
+        ocy = o.y + o.h / 2.0
+        dup = False
+        for k in uniq:
+            kcx = k.x + k.w / 2.0
+            kcy = k.y + k.h / 2.0
+            if (abs(ocx - kcx) < (0.5 * max(o.w, k.w))) and                (abs(ocy - kcy) < (0.5 * max(o.h, k.h))):
+                dup = True
+                break
+        if not dup:
+            uniq.append(o)
+
+    for obj in uniq:
         if obj.class_id not in RING_CLASS_IDS:
             continue
         if obj.score < RING_YOLO_CONF:
             continue
         if (obj.w < 8) or (obj.h < 8):
             continue
+        if (obj.w > RING_MAX_W) or (obj.h > RING_MAX_H):
+            continue
+        if (obj.w * obj.h) > RING_MAX_AREA:
+            continue
+        # 中间圆不可能贴在画面最边上：贴边的 class7 基本是左右圆被误认/误检
+        if (obj.class_id == RING_CLASS_IDS[1]):
+            mx = obj.x + obj.w / 2.0
+            if (mx < RING_MID_EDGE_PX) or (mx > img_w - RING_MID_EDGE_PX):
+                continue
 
         si = RING_CLASS_IDS.index(obj.class_id)
         b = (int(obj.x), int(obj.y), int(obj.w), int(obj.h))
@@ -294,8 +332,18 @@ def find_yolo_circles(objs):
         ring_slot_x[0] = None
         ring_slot_x[2] = None
 
-    # 中间 class7 漏检时，用左右两个圆的中点补中间
-    if (slots[1] is None) and (slots[0] is not None) and (slots[2] is not None):
+    # 同一个圆被分到两个槽（例如 1 号圆同时被认成 class6 和 class7）：
+    # 中间槽和左右槽挨得太近就丢掉中间，避免车朝 1 号圆纠、下一帧又纠正回来
+    if (slots[1] is not None) and (slots[0] is not None):
+        if (_box_cx(slots[1]) - _box_cx(slots[0])) < RING_SLOT_MIN_GAP_PX:
+            slots[1] = None
+    if (slots[1] is not None) and (slots[2] is not None):
+        if (_box_cx(slots[2]) - _box_cx(slots[1])) < RING_SLOT_MIN_GAP_PX:
+            slots[1] = None
+
+    # 左右两个圆都在：中间圆直接按几何中点算，不信 class7。
+    # class7 经常把 1 号圆误认成中间圆，车会朝 1 号圆纠，然后下一帧又纠正回来，来回摆。
+    if (slots[0] is not None) and (slots[2] is not None):
         mx = (_box_cx(slots[0]) + _box_cx(slots[2])) / 2.0
         my = (_box_cy(slots[0]) + _box_cy(slots[2])) / 2.0
         w = (slots[0][2] + slots[2][2]) / 2.0
@@ -318,6 +366,12 @@ def find_blob_rings(img):
                                area_threshold = RING_MIN_AREA,
                                pixels_threshold = RING_MIN_AREA,
                                merge = True, margin = 10)
+        if not blobs:
+            # 光线暗时黑环发灰，用宽一点的阈值再找一次
+            blobs = img.find_blobs(RING_THRESH_WIDE,
+                                   area_threshold = RING_MIN_AREA,
+                                   pixels_threshold = RING_MIN_AREA,
+                                   merge = True, margin = 10)
     except Exception as e:
         if not _blob_err_shown:
             print(f"find_blobs 不可用: {e}")
@@ -325,6 +379,10 @@ def find_blob_rings(img):
         return [None, None, None]
 
     boxes = []
+    try:
+        img_w, img_h = img.w(), img.h()
+    except Exception:
+        img_w, img_h = 640, 480
     for b in blobs:
         r = _blob_box(b)
         if r is None:
@@ -335,6 +393,24 @@ def find_blob_rings(img):
         ar = bw / float(bh)
         if (ar < RING_ASPECT_LO) or (ar > RING_ASPECT_HI):
             continue
+
+        # 尺寸上限：整片暗区、车轮这类大团块直接丢
+        if (bw > RING_MAX_W) or (bh > RING_MAX_H) or ((bw * bh) > RING_MAX_AREA):
+            continue
+
+        # 贴边：真圆环在画面里是完整的一块，贴边基本是大片暗区
+        if (r[0] <= RING_BORDER_PX) or (r[1] <= RING_BORDER_PX) or \
+           ((r[0] + bw) >= (img_w - RING_BORDER_PX)) or \
+           ((r[1] + bh) >= (img_h - RING_BORDER_PX)):
+            continue
+
+        # 填充率：圆环中间是空的；车轮、阴影是实心的，接近 1.0
+        try:
+            if (b.pixels() / float(bw * bh)) > RING_FILL_MAX:
+                continue
+        except Exception:
+            pass
+
         boxes.append(r)
 
     # 最多三个，取面积最大的（圆环比数字、杂点大得多）
@@ -359,9 +435,12 @@ RING_SMOOTH_ALPHA  = 0.80   # 圆环坐标平滑权重，调大响应快，避�
 RING_GATE_PX       = 120    # 车在动时圆环位移会超过 45 像素，放宽到 120
 RING_HOLD_FRAMES   = 2      # 某帧圆环缺失时最多保持 2 帧
 RING_REJECT_FRAMES = 2      # 跳变超门限最多拒绝 2 帧
+RING_BIG_JUMP_PX       = 250   # 超过这个的跳变几乎都是认错：对位时车一次只挪几毫米
+RING_BIG_REJECT_FRAMES = 25    # 大跳变要连续约 25 帧（2.5 秒）才接受，防止 1 号圆被误认成中间圆
 RING_BLOB_INTERVAL_MS = 200  # 黑圆环团块兜底最多 5Hz：to_rgb + find_blobs 很吃 CPU，不能每帧跑
 RING_BLOB_ENABLE = True      # False = 关掉黑色团块兜底，只用 YOLO 找圆（怀疑摄像头带不动时对比用）
-RING_SLOT_GATE_PX = 160    # 已知槽位匹配门限：圆移动超过它就不按历史位置硬套
+RING_SLOT_GATE_PX = 160
+RING_SLOT_MIN_GAP_PX = 150   # 相邻两个槽的圆心 x 至少要差这么多，否则是同一个圆被认成两种    # 已知槽位匹配门限：圆移动超过它就不按历史位置硬套
 RING_LR_MIN_PX    = 500.0  # 1、3 号圆中心距至少 500 像素；小于它按误识别丢掉左右
 
 # 对位目标：与 STM32 的 PLACE_TARGET_X/Y 保持一致（中间圆环应压到画面这个点）
@@ -425,8 +504,15 @@ def rings_smooth(rings):
                 ring_out[i] = 0
             else:
                 ring_out[i] += 1
-                if ring_out[i] <= RING_REJECT_FRAMES:
-                    # 单帧跳太大：先认为认错了，沿用上一帧位置，切线不动
+                # 大跳变（1 号圆被认成中间圆这类）要连续很久都成立才接受；
+                # 对位时车挪几毫米，圆环不可能瞬间跳 250 像素
+                if (dx * dx + dy * dy) > (RING_BIG_JUMP_PX * RING_BIG_JUMP_PX):
+                    jump_limit = RING_BIG_REJECT_FRAMES
+                else:
+                    jump_limit = RING_REJECT_FRAMES
+
+                if ring_out[i] <= jump_limit:
+                    # 认为是认错了：沿用上一帧位置，切线不动
                     cx, cy, w, h = lcx, lcy, lw, lh
                 else:
                     # 连续多帧都在门限外：真的动了，跟过去
@@ -488,11 +574,18 @@ def keep_best_per_class(objs):
     每个类型最多留一个，保留 score 最高的那个。
     """
     best = {}
+    keep = []
     for obj in objs:
+        # 圆环不能按类别去重：模型经常把 1/2/3 号圆标成同一个 class，
+        # 按类去重会把其它圆直接删掉（3 号圆一出、1 号圆就“消失”就是这个原因）。
+        # 圆环交给 find_yolo_circles 按位置去重（中心重合才删）。
+        if obj.class_id in RING_CLASS_IDS:
+            keep.append(obj)
+            continue
         old = best.get(obj.class_id)
         if (old is None) or (obj.score > old.score):
             best[obj.class_id] = obj
-    return list(best.values())
+    return list(best.values()) + keep
 
 
 detector = nn.YOLO11(model="/root/yolo11/color_shuzi_YOLO_4/model_11589.mud", dual_buff = True)
