@@ -365,7 +365,7 @@ RING_SLOT_GATE_PX = 160    # 已知槽位匹配门限：圆移动超过它就不
 RING_LR_MIN_PX    = 500.0  # 1、3 号圆中心距至少 500 像素；小于它按误识别丢掉左右
 
 # 对位目标：与 STM32 的 PLACE_TARGET_X/Y 保持一致（中间圆环应压到画面这个点）
-RING_ALIGN_TX = 340
+RING_ALIGN_TX = 320
 RING_ALIGN_TY = 225
 last_blob_ms   = 0.0
 last_rings_blob = [None, None, None]

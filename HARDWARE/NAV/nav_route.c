@@ -51,15 +51,24 @@ static const NavStartZone_t s_start_zones[] =
 
 /* 原料区抓完、第一次转向（通常是 90 度）单独补偿：
    负值 = 少转，正值 = 多转；只影响离开原料区这一次，其他转弯不变。 */
-#define NAV_RAW_LEAVE_TRIM_DEG  (-4.5f)
+#define NAV_RAW_LEAVE_TRIM_DEG  (0.0f)   /* 已并入 NAV_CW_TURN_TRIM_DEG，这里保持 0 */
 /* 原料区抓完那一脚转弯单独放慢：车上带着料、机械臂还伸着，重心靠前，
    转快了收不住容易冲过头。这里只改转速，不改角度。 */
-#define NAV_TURN_SPEED_RAW_LEAVE 180
+/* 现在和其他转弯同速。之前放慢到 180，转弯时间变长，顺时针系统偏差
+   累积更多，通用的 NAV_CW_TURN_TRIM_DEG 是按正常转速标定的，
+   转速一慢就对不上，所以又变回多转。 */
+#define NAV_TURN_SPEED_RAW_LEAVE 280
 
 /* 启停区 2 出发后的第一脚转弯：方向和原料区那一脚一样（顺时针 90 度），
    这台车顺时针转弯会系统性多转，按原料区标定出来的 4.5 度补回来。
    负值 = 少转。只影响启停区 2 出发后的第一脚，其他转弯不变。 */
-#define NAV_ZONE2_FIRST_TRIM_DEG  (-4.5f)
+/* 顺时针转弯（场地角增大、yaw 减小）统一补偿：
+   实测这台车顺时针转 90 度会多转约 4.5 度，逆时针正常。
+   按角度比例补（90 度补 4.5，45 度补 2.25），只影响导航转弯。 */
+#define NAV_CW_TURN_TRIM_DEG      (-4.75f)   /* 负值 = 少转；90 度按这个值补 */
+
+/* 下面这两个原来的单点补偿保留为 0，由上面的通用补偿统一处理 */
+#define NAV_ZONE2_FIRST_TRIM_DEG  (0.0f)
 
 /* 启停区 2 出发、转弯后往二维码板那段直行：A* 算出来是 750mm，
    实测车停得离板还差一截，这里单独补。按现场量到的差值调这个数。 */
@@ -409,6 +418,14 @@ static void Nav_StartTurn(s16 target, u8 after)
         {
             delta = df;         /* 正常情况：按绝对目标转 */
         }
+    }
+
+    /* 顺时针转弯（delta 为负）统一少转一点，补掉实测的系统偏差；
+       转完把当前车头重新锚定成绝对角度，直行不会把它纠回去。 */
+    if ((delta < -10.0f) && (delta > -135.0f))
+    {
+        extra += NAV_CW_TURN_TRIM_DEG * ((-delta) / 90.0f);
+        s_turn_reanchor = 1U;
     }
 
     if (CarPID_TurnAngleExtra(delta, speed, extra) == 0U)
