@@ -1339,8 +1339,13 @@ static u8 KeySeq_Task(const SeqParams_t *p,
 #define PLACE_SERVO_GAP_MS      700U    /* 放置动作每个舵机后等它到位（ms），2号舵机要转180° */
 #define PLACE_TURN_DIR_INIT     (-1)    /* 倾角为正时先按这个方向转，反了自动翻 */
 #define PLACE_Y_DIR_INIT        (-1)    /* 上下（画面 y）纠正方向：实车反了就改这里 */
-#define PLACE_SERVO2_FIRST_DEG  17.0f   /* 第一个放置的圆环：2号舵机第二步 17° */
+#define PLACE_SERVO2_FIRST_DEG  17.0f   /* 第 2/3 个放置的基准：17° */
 #define PLACE_SERVO2_STEP_DEG   90.0f   /* 之后每后一个 +90° */
+#define PLACE_SERVO2_START_DEG  15.0f   /* 第一个放置的：2号舵机 15°（原来 17°） */
+/* 第 idx 个圆环对应的 2 号舵机角度：idx=0 用 15°，之后仍是 17+90*idx（107、197） */
+#define PLACE_SERVO2_DEG(idx) \
+    (((idx) == 0U) ? PLACE_SERVO2_START_DEG : \
+     (PLACE_SERVO2_FIRST_DEG + PLACE_SERVO2_STEP_DEG * (float)(idx)))
 /* 默认顺序 2 -> 3 -> 1；第一轮用二维码第 2 组、第二轮用第 4 组覆盖 */
 static const u8 s_place_order_default[3] = { 2U, 3U, 1U };
 static u8 s_place_order[3] = { 2U, 3U, 1U };  /* 由二维码第 2/4 组覆盖 */
@@ -2467,7 +2472,7 @@ static void Place_Reset(void)
     s_place_gain_y     = PLACE_MM_PER_PX;
     s_place_gain_x     = PLACE_MM_PER_PX_X;
     s_place_gain_ang   = PLACE_TURN_GAIN;
-    s_place_servo2_deg = PLACE_SERVO2_FIRST_DEG;
+    s_place_servo2_deg = PLACE_SERVO2_START_DEG;
     s_place_last_step  = 0;
     s_place_last_turn  = 0.0f;
     s_place_still_init = 0U;
@@ -2907,8 +2912,7 @@ static u8 Place_Task(const SeqParams_t *p)
         if (s_place_seq_idx < PLACE_ORDER_COUNT)
         {
             ring = s_place_order[s_place_seq_idx];
-            s_place_servo2_deg = PLACE_SERVO2_FIRST_DEG +
-                                 PLACE_SERVO2_STEP_DEG * (float)s_place_seq_idx;
+            s_place_servo2_deg = PLACE_SERVO2_DEG(s_place_seq_idx);
 
             if (ring == 2U)
             {
@@ -2927,8 +2931,7 @@ static u8 Place_Task(const SeqParams_t *p)
         {
             ri   = s_place_seq_idx - PLACE_ORDER_COUNT;
             ring = s_place_order[ri];
-            s_place_servo2_deg = PLACE_SERVO2_FIRST_DEG +
-                                 PLACE_SERVO2_STEP_DEG * (float)ri;
+            s_place_servo2_deg = PLACE_SERVO2_DEG(ri);
 
             if (ring == 2U)
             {
@@ -3459,8 +3462,7 @@ int main(void)
             u8 ring;
 
             ring = s_place_order[s_test_place_idx];
-            s_place_servo2_deg = PLACE_SERVO2_FIRST_DEG +
-                                 PLACE_SERVO2_STEP_DEG * (float)s_test_place_idx;
+            s_place_servo2_deg = PLACE_SERVO2_DEG(s_test_place_idx);
 
             if (ring == 2U)
             {
@@ -3497,8 +3499,7 @@ int main(void)
             u8 ring;
 
             ring = s_place_order[s_test_recover_idx];
-            s_place_servo2_deg = PLACE_SERVO2_FIRST_DEG +
-                                 PLACE_SERVO2_STEP_DEG * (float)s_test_recover_idx;
+            s_place_servo2_deg = PLACE_SERVO2_DEG(s_test_recover_idx);
 
             if (ring == 2U)
             {
