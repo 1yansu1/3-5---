@@ -45,6 +45,17 @@ static const NavStartZone_t s_start_zones[] =
 #define NAV_START_DIAG_MM       250     /* 斜走距离 mm（落点格 40，二维码前不再向右挪） */
 #define NAV_START_DIAG_SIDE     0U      /* 0 = 车头左前（图左下） */
 #define NAV_TURN_TOL            2.0f    /* 差这么小就不再转 */
+/* 转完再校验：控制器按“量到的 yaw”停，但刹车后车身可能还会滑一点，
+   而且每次滑多少不一样。停稳后重新量一次，超过阈值就补一个小修正，
+   避免带着偏差去走下一段（180 度转完接着走长直线时最明显）。
+   停稳不用死等固定时间：每 120ms 采一次 yaw，变化小于 0.2° 就算停了，
+   多数情况 120~240ms 就能往下走；还在滑就继续等，最多等 900ms。 */
+#define NAV_TURN_VERIFY_GAP_MS      120U   /* 每次采样间隔 */
+#define NAV_TURN_VERIFY_STILL_DEG   0.2f   /* 一个间隔里 yaw 变化小于它算停稳 */
+#define NAV_TURN_VERIFY_MAX_MS      900U   /* 等停稳最多等这么久 */
+#define NAV_TURN_VERIFY_TOL_DEG     0.8f   /* 超过这个角度才补 */
+#define NAV_TURN_VERIFY_MAX         2U     /* 最多补几次，防止来回蹭 */
+#define NAV_TURN_VERIFY_SPEED       150    /* 补修正的转速 mm/s */
 /* 绝对航向一致性门限：绝对目标和按模型该转的角度差超过它，
    就认为基准不可信，先把基准重新锚定到当前车头，不硬纠。 */
 #define NAV_YAW_ANCHOR_TOL      15.0f
@@ -180,6 +191,13 @@ static float s_turn_extra_deg = 0.0f;  /* 下一次 Nav_StartTurn 的额外补偿，度 */
 static s16 s_turn_speed_use   = (s16)NAV_TURN_SPEED;  /* 下一次 Nav_StartTurn 用的转速，转过一次就复位 */
 static u8  s_qr_ready = 0U;     /* 1 = 已收到二维码内容，二维码位不用等 */
 static u8  s_turn_reanchor = 0U; /* 1 = 这一脚转完，把当前车头重新当成绝对角度 */
+static u8  s_turn_verify_wait = 0U; /* 1 = 转完后正在等停稳再量一次 */
+static u8  s_turn_verify_cnt  = 0U; /* 已经补过几次小修正 */
+static u32 s_turn_verify_tick = 0U; /* 开始等待/开始补修正的时刻 */
+static float s_turn_verify_yaw = 0.0f; /* 上一次采样的 yaw，用来判断停稳 */
+static float s_turn_verify_yaw0 = 0.0f; /* 控制器认为转完那一刻的 yaw（校验基准） */
+static u8  s_turn_verify_done_ref  = 0U; /* 当前这一转实际用的基准方式 */
+static u32 s_turn_verify_start = 0U;   /* 进入“等停稳”的时刻（总超时用） */
 
 /*============================ 动作入口 ============================*/
 /* 原料区抓取：置 s_action_wait，main.c 每圈调 Grab_Task()；
@@ -376,6 +394,36 @@ static float Nav_YawNearest(float yaw_target)
 
    有基准时按【绝对角度】算该转多少：每个弯都瞄同一个绝对 yaw，
    不会一个弯一个弯地攒误差。绝对目标和模型差太多时先重新锚定基准。 */
+/* 什么时候用“控制器认为转完那一刻的 yaw”当校验基准：
+   1) 启停区 2 出发：起步斜走完那一转、到二维码那一转（这两转都是顺时针带补偿）；
+   2) 从粗加工区那一站开始（含）后面的转弯都带补偿，同样得这么校。
+   其余（启停区 1 起步到原料区之前、二维码到原料区）仍按导航名义角度。 */
+static u8 Nav_TurnUseDoneRef(void)
+{
+    u8 i;
+    u8 n;
+
+    /* 启停区 2：起步斜走完那一转、以及到二维码那一转都是顺时针带补偿，
+       这两段用完成时 yaw；二维码之后路线和启停区 1 完全一样，交回下面的规则。
+       模式是每一转单独决定的，不存在“上一转”的状态带过来。 */
+    if ((s_start_idx == 1U) && (s_stop_idx == 0U))
+    {
+        return 1U;
+    }
+
+    n = (s_stop_idx < (u8)NAV_STOP_COUNT) ? s_stop_idx : (u8)(NAV_STOP_COUNT - 1U);
+
+    for (i = 0U; i <= n; i++)
+    {
+        if (s_route[i].action == NAV_ACT_PLACE_ROUGH)
+        {
+            return 1U;
+        }
+    }
+    return 0U;
+}
+
+
 static void Nav_StartTurn(s16 target, u8 after)
 {
     s16 d;
@@ -385,6 +433,11 @@ static void Nav_StartTurn(s16 target, u8 after)
 
     s_turn_extra_deg = 0.0f;
     s_turn_speed_use = (s16)NAV_TURN_SPEED;
+
+    /* 新一轮转弯：校验状态清零，等这次转完再量 */
+    s_turn_verify_wait = 0U;
+    s_turn_verify_cnt  = 0U;
+    s_turn_verify_done_ref = Nav_TurnUseDoneRef();
 
     d = (s16)target - (s16)s_heading;
     while (d > 180)  { d -= 360; }
@@ -472,6 +525,7 @@ void Nav_Start(void)
     s_after_turn     = 0U;
     s_turn_speed_use = (s16)NAV_TURN_SPEED;
     s_turn_reanchor  = 0U;
+    s_turn_verify_done_ref  = 0U;
 
     /* 开机基准：这一刻车头朝 NAV_START_HEADING，记下对应绝对 yaw。 */
     s_yaw_ref_ok = 0U;
@@ -566,6 +620,26 @@ static u8 Nav_UpdatePosAfterDiag(void)
     s_cx = cx;
     s_cy = cy;
     return 1U;
+}
+
+
+/* 转弯收尾：写回航向，需要时把当前车头重新锚定成绝对基准，再进下一状态。
+   正常转完、和小修正没转完（超时/中止）都走这里，避免卡死或整条路线报错。 */
+static void Nav_FinishTurn(void)
+{
+    s_turn_verify_wait = 0U;
+    s_heading = s_pending_heading;
+
+    /* 原料区那一脚带偏置角度不补偿，转完的车头就是下一次的绝对角度；
+       把锚点收回来，别让后面直行把偏差再带出去。 */
+    if ((s_turn_reanchor != 0U) && (s_yaw_ref_ok != 0U))
+    {
+        s_yaw_ref = CarPID_GetYaw()
+                  + (float)((s16)s_heading - s_start_heading);
+    }
+    s_turn_reanchor = 0U;
+
+    Nav_SetState(s_after_turn);
 }
 
 
@@ -699,24 +773,91 @@ void Nav_Task(void)
         case NAV_ST_WAIT_TURN:
             if (cs == CARPID_DONE)
             {
-                s_heading = s_pending_heading;
+                float e;
+                float ynow;
+                float dy;
 
-                /* 原料区那一脚带着角度补偿：转完的车头就当成这一段的绝对角度，
-                   重新锚定，后面的直行不要按旧基准把它纠回去。 */
-                if ((s_turn_reanchor != 0U) && (s_yaw_ref_ok != 0U))
+                /* 主转弯完成后先看车是不是真停了：每 120ms 采一次 yaw，
+                   变化小于 0.2° 就算停稳，立刻继续；还在滑就继续等
+                   （最多 900ms）。大部分情况 120~240ms 就够，比死等省时间。 */
+                ynow = CarPID_GetYaw();
+
+                if (s_turn_verify_wait == 0U)
                 {
-                    s_yaw_ref = CarPID_GetYaw()
-                              + (float)((s16)s_heading - s_start_heading);
+                    s_turn_verify_wait  = 1U;
+                    s_turn_verify_cnt   = 0U;
+                    s_turn_verify_yaw   = ynow;
+                    s_turn_verify_yaw0  = ynow;
+                    s_turn_verify_tick  = Tick_Get();
+                    s_turn_verify_start = s_turn_verify_tick;
+                    break;
                 }
-                s_turn_reanchor = 0U;
 
-                Nav_SetState(s_after_turn);
+                if (Tick_Elapsed(s_turn_verify_tick) < NAV_TURN_VERIFY_GAP_MS)
+                {
+                    break;                      /* 采样间隔没到 */
+                }
+
+                dy = ynow - s_turn_verify_yaw;
+                if (dy < 0.0f) { dy = -dy; }
+
+                if ((dy > NAV_TURN_VERIFY_STILL_DEG) &&
+                    (Tick_Elapsed(s_turn_verify_start) < NAV_TURN_VERIFY_MAX_MS))
+                {
+                    s_turn_verify_yaw  = ynow;
+                    s_turn_verify_tick = Tick_Get();
+                    break;                      /* 还在滑，继续等 */
+                }
+
+                /* 校验基准分两种：
+                   - 普通转弯：按导航名义角度（和之前一样），管住停稳后的漂移；
+                   - 原料区出来那一转：带 -4.75° 补偿、故意少转一点再重新锚定，
+                     按名义角度纠会把补偿又转回来，所以以“控制器认为转完那一刻
+                     的 yaw”为准，只补它停稳后又漂走的部分。 */
+                if ((s_turn_verify_cnt < NAV_TURN_VERIFY_MAX) &&
+                    ((s_turn_verify_done_ref != 0U) || (s_yaw_ref_ok != 0U)))
+                {
+                    if (s_turn_verify_done_ref != 0U)
+                    {
+                        e = s_turn_verify_yaw0 - CarPID_GetYaw();
+                    }
+                    else
+                    {
+                        e = Nav_HeadingToYaw(s_pending_heading) - CarPID_GetYaw();
+                    }
+
+                    while (e > 180.0f)  { e -= 360.0f; }
+                    while (e < -180.0f) { e += 360.0f; }
+
+                    if ((e > NAV_TURN_VERIFY_TOL_DEG) || (e < -NAV_TURN_VERIFY_TOL_DEG))
+                    {
+                        s_turn_verify_cnt++;
+                        s_turn_verify_yaw   = ynow;
+                        s_turn_verify_tick  = Tick_Get();
+                        s_turn_verify_start = s_turn_verify_tick;
+
+                        if (CarPID_TurnAngleFine(e, (s16)NAV_TURN_VERIFY_SPEED) != 0U)
+                        {
+                            break;              /* 补完再回来量一次 */
+                        }
+                    }
+                }
+
+                Nav_FinishTurn();
             }
             else if ((cs == CARPID_TIMEOUT) ||
                      (cs == CARPID_ERROR) ||
                      (cs == CARPID_ABORTED))
             {
-                Nav_SetState(NAV_ST_ERROR);
+                if (s_turn_verify_wait != 0U)
+                {
+                    /* 小修正没转完：按当前角度收尾，别让整条路线报错 */
+                    Nav_FinishTurn();
+                }
+                else
+                {
+                    Nav_SetState(NAV_ST_ERROR);
+                }
             }
             break;
 
