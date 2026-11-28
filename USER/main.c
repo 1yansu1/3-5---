@@ -1315,8 +1315,8 @@ static u8 KeySeq_Task(const SeqParams_t *p,
 #define GRAB_AT_REF_STILL       1
 
 /* ---------- 粗加工区放置对位：三个带数字的圆（左=1，中=2，右=3） ---------- */
-#define PLACE_TARGET_X          320     /* 圆环对位目标 x（画面中心） */
-#define PLACE_TARGET_Y          225     /* 圆环对位目标 y */
+#define PLACE_TARGET_X          325     /* 圆环对位目标 x（画面中心） */
+#define PLACE_TARGET_Y          227     /* 圆环对位目标 y */
 #define PLACE_TOL_PX            2       /* x/y 对准允许误差，±2 像素内算到位 */
 #define PLACE_TILT_TOL_DEG      1.2f    /* 三圆连线水平角容差，放宽避免一直转 */
 #define PLACE_MM_PER_PX         0.30f   /* 像素 -> 毫米，先保守，避免一次走过头 */
@@ -2030,6 +2030,10 @@ static u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
                 Grab_SendOrder(s_grab_order);
                 delay_ms(60);   /* 给摄像头一帧时间处理 SET，再发后面的 OK */
             }
+            /* 放置顺序跟批次走：同一批的粗加工区和暂存区用同一组顺序
+               （第 1 批 = 第 2 组，第 2 批 = 第 4 组），下一批抓料时才切换 */
+            s_place_round = (s_grab_count == 0U) ? 0U : 1U;
+
             s_grab_count++;
 
             s_grab_seg    = 0U;
@@ -2602,7 +2606,7 @@ static const SeqAction_t s_place_ring2_actions[] =
     { ACT_STEPPER1, -1.1f },                /* 4. 步进1 -1.1 圈 */
     { ACT_SERVO3,   0.0f },                 /* 5. 3号舵机 -> 0° */
     { ACT_STEPPER1, 1.1f },                 /* 6. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   70.0f },                /* 7. 1号舵机 -> 70° */
+    { ACT_SERVO1,   72.0f },                /* 7. 1号舵机 -> 72° */
     { ACT_STEPPER1, -3.28f },                /* 8. 步进1 -3.28 圈 */
     { ACT_SERVO3,   40.0f },                /* 9. 3号舵机 -> 40° */
     { ACT_STEPPER1, 3.28f },                 /* 10. 步进1 +3.28 圈 */
@@ -2618,7 +2622,7 @@ static const SeqAction_t s_place_ring1_actions[] =
     { ACT_STEPPER1, -1.1f },                /* 4. 步进1 -1.1 圈 */
     { ACT_SERVO3,   0.0f },                 /* 5. 3号舵机 -> 0° */
     { ACT_STEPPER1, 1.1f },                 /* 6. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   117.0f },                /* 7. 1号舵机 -> 117° */
+    { ACT_SERVO1,   125.0f },                /* 7. 1号舵机 -> 125° */
     { ACT_STEPPER2, 1.1f },                 /* 8. 步进2 +1.1 圈 */
     { ACT_STEPPER1, -3.28f },               /* 9. 步进1 -3.28 圈 */
     { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
@@ -2637,11 +2641,11 @@ static const SeqAction_t s_place_ring3_actions[] =
     { ACT_SERVO3,   -10.0f },                 /* 5. 3号舵机 -> -10° */
     { ACT_STEPPER1, 1.1f },                 /* 6. 步进1 +1.1 圈 */
     { ACT_SERVO1,   30.0f },               /* 7. 1号舵机 -> 30° */
-    { ACT_STEPPER2, 2.0f },                 /* 8. 步进2 +2.0 圈 */
+    { ACT_STEPPER2, 1.9f },                 /* 8. 步进2 +1.9 圈 */
     { ACT_STEPPER1, -3.28f },               /* 9. 步进1 -3.28 圈 */
     { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
     { ACT_STEPPER1, 3.28f },                /* 11. 步进1 +3.28 圈 */
-    { ACT_STEPPER2, -2.0f },                /* 12. 步进2 -2.0 圈 */
+    { ACT_STEPPER2, -1.9f },                /* 12. 步进2 -1.9 圈 */
 };
 
 #define PLACE_RING3_ACTION_COUNT  ((u8)(sizeof(s_place_ring3_actions) / sizeof(s_place_ring3_actions[0])))
@@ -2649,7 +2653,7 @@ static const SeqAction_t s_place_ring3_actions[] =
 /* 圆环2的回收动作；2号舵机角度由 s_place_order[] 中的位置覆盖 */
 static const SeqAction_t s_place_recover_ring2_actions[] =
 {
-    { ACT_SERVO1,   70.0f },                /* 1. 1号舵机 -> 70° */
+    { ACT_SERVO1,   72.0f },                /* 1. 1号舵机 -> 72° */
     { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机 -> 17°（按顺序覆盖） */
     { ACT_STEPPER1, -3.28f },               /* 3. 步进1 -3.28 圈 */
     { ACT_SERVO3,   0.0f },                 /* 4. 3号舵机 -> 0° */
@@ -2665,7 +2669,7 @@ static const SeqAction_t s_place_recover_ring2_actions[] =
 /* 圆环1的回收动作；2号舵机在放置角度基础上 */
 static const SeqAction_t s_place_recover_ring1_actions[] =
 {
-    { ACT_SERVO1,   117.0f },                /* 1. 1号舵机 -> 117° */
+    { ACT_SERVO1,   125.0f },                /* 1. 1号舵机 -> 125° */
     { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机 -> 上一次角度 +90°（按顺序覆盖） */
     { ACT_STEPPER2, 1.1f },                 /* 3. 步进2 +1.1 圈 */
     { ACT_STEPPER1, -3.28f },               /* 4. 步进1 -3.28 圈 */
@@ -2685,11 +2689,11 @@ static const SeqAction_t s_place_recover_ring3_actions[] =
 {
     { ACT_SERVO1,   30.0f },               /* 1. 1号舵机 -> 30° */
     { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机 -> 上一次角度 +90°（按顺序覆盖） */
-    { ACT_STEPPER2, 2.0f },                 /* 3. 步进2 +2.0 圈 */
+    { ACT_STEPPER2, 1.9f },                 /* 3. 步进2 +1.9 圈 */
     { ACT_STEPPER1, -3.28f },               /* 4. 步进1 -3.28 圈 */
     { ACT_SERVO3,   0.0f },                 /* 5. 3号舵机 -> 0° */
     { ACT_STEPPER1, 3.28f },                /* 6. 步进1 +3.28 圈 */
-    { ACT_STEPPER2, -2.0f },                /* 7. 步进2 -2.0 圈 */
+    { ACT_STEPPER2, -1.9f },                /* 7. 步进2 -1.9 圈 */
     { ACT_SERVO1,   242.0f },               /* 8. 1号舵机 -> 242° */
     { ACT_STEPPER1, -1.1f },                /* 9. 步进1 -1.1 圈 */
     { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
@@ -2897,11 +2901,7 @@ static u8 Place_Task(const SeqParams_t *p)
                                 ? PLACE_ORDER_COUNT
                                 : (2U * PLACE_ORDER_COUNT)))
         {
-            if (s_place_round < 1U)
-            {
-                s_place_round++;
-            }
-            return 1U;
+            return 1U;   /* 批次不在这里切：s_place_round 在每次原料抓取时按批次设好 */
         }
 
         if (s_place_seq_idx < PLACE_ORDER_COUNT)
