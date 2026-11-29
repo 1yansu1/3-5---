@@ -126,7 +126,7 @@ static NavStop_t s_route[] =
     { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,  80,   0,   0,   0},  /* 粗加工区，车头朝图左（左侧对着粗加工区）：放 3 个 */
     { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                    0,   0,   0,   0},  /* 原地取 3 个（同朝向） */
     {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, 100,   0,  50,  80},  /* 暂存区，车头朝图左：放 3 个 */
-    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, -20, 160,  30,   0},  /* 第二批原料区 */
+    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, -70, 110, -20, -20},  /* 第二批原料区：暂存区过来，第一段少 20mm、第二段少 50mm */
     { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,  80,   0,   0,   0},
     { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                    0,   0,   0,   0},
     {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, 100,   0,  50,  80},  /* 第二批码垛 */
