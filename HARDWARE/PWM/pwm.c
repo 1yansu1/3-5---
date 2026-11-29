@@ -256,3 +256,18 @@ void Motor_BrakeAll(void)
 	Motor_Brake(MOTOR_rightdown);
 	Motor_Brake(MOTOR_rightup);
 }
+
+/* 短路制动：两根输入都拉高，TB6612 进入 short brake。
+   和 Motor_Brake 的区别：那个受 MOTOR_STOP_SHORT_BRAKE 配置控制（默认是“断开/滑行”），
+   这个是给锁轮用的，不管配置，直接短接绕组，停住时也有保持力。 */
+void Motor_ShortBrake(MotorId_t id)
+{
+	switch(id)
+	{
+		case MOTOR_leftup:    MOTOR_AIN1_H; MOTOR_AIN2_H; break;
+		case MOTOR_leftdown:  MOTOR_BIN1_H; MOTOR_BIN2_H; break;
+		case MOTOR_rightdown: MOTOR_CIN1_H; MOTOR_CIN2_H; break;
+		case MOTOR_rightup:   MOTOR_DIN1_H; MOTOR_DIN2_H; break;
+		default: break;
+	}
+}

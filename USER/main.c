@@ -1284,7 +1284,7 @@ static u8 KeySeq_Task(const SeqParams_t *p,
 #define GRAB_STILL_PX          4       /* 坐标变化小于它算“没动”（像素） */
 #define GRAB_STILL_MS          300U    /* 连续这么久、且期间有新的摄像头帧，没动 = 物料停稳；转盘是移动一会停一会，只能按静止物料纠正 */
 #define GRAB_STILL_FAST_MS     100U    /* 已经确认停过一次后，后续每步只要 100ms 没动就够；转盘重新转会被 4px 变化判出来 */
-#define GRAB_ALIGN_DEADBAND    5       /* 对准死区（像素）：从 8 缩小到 5，抓取前纠得更准 */
+#define GRAB_ALIGN_DEADBAND    3       /* 对准死区（像素）：水平和垂直偏差都 ≤3 才算对准 */
 #define GRAB_ALIGN_MM_PER_PX   0.45f   /* 1 像素约多少毫米：决定每步走多远，实车可微调 */
 #define GRAB_ALIGN_MAX_STEP_MM 100      /* 单次修正最大步长 mm */
 #define GRAB_ALIGN_MIN_STEP_MM 2       /* 单次修正最小步长 mm */
@@ -1300,8 +1300,8 @@ static u8 KeySeq_Task(const SeqParams_t *p,
 #define GRAB_ALIGN_LOST_TOL    30      /* 丢目标时，最后一次误差小于它就算对准 */
 #define GRAB_ALIGN_LOST_MS     1500U   /* 丢目标超过这么久：不再等，直接抓 */
 #define GRAB_LOST_GRAB_ENABLE   0       /* 1 = 丢目标超时后按最后坐标盲抓（原逻辑）；0 = 一直等目标回来 */
-#define GRAB_ARRIVE_TOL_PX     10      /* 水平方向：物块回到对位记录点 ±15 像素内、停稳才开抓 */
-#define GRAB_ARRIVE_TOL_Y_PX    5      /* 竖直方向：物块回到对位记录点 ±10 像素内、停稳才开抓 */
+#define GRAB_ARRIVE_TOL_PX     12      /* 水平方向回到对位记录点，±12 像素以内、停稳才开抓 */
+#define GRAB_ARRIVE_TOL_Y_PX    8       /* 垂直方向回到对位记录点，±8 像素以内、停稳才开抓 */
 #define GRAB_ARRIVE_TOL_SOFT_PX   35   /* 宽松抓取窗口：紧窗口进不去时用 */
 #define GRAB_ARRIVE_TOL_SOFT_Y_PX 28
 #define GRAB_SOFT_GRAB_MS         700U /* 在宽松窗口稳定这么久还进不去紧窗口，就按宽松的抓 */
@@ -1316,8 +1316,8 @@ static u8 KeySeq_Task(const SeqParams_t *p,
 
 /* ---------- 粗加工区放置对位：三个带数字的圆（左=1，中=2，右=3） ---------- */
 #define PLACE_TARGET_X          325     /* 圆环对位目标 x（画面中心） */
-#define PLACE_TARGET_Y          227     /* 圆环对位目标 y */
-#define PLACE_TOL_PX            2       /* x/y 对准允许误差，±2 像素内算到位 */
+#define PLACE_TARGET_Y          229     /* 圆环对位目标 y */
+#define PLACE_TOL_PX            1       /* x/y 对准允许误差，±1 像素内算到位 */
 #define PLACE_TILT_TOL_DEG      1.2f    /* 三圆连线水平角容差，放宽避免一直转 */
 #define PLACE_MM_PER_PX         0.30f   /* 像素 -> 毫米，先保守，避免一次走过头 */
 #define PLACE_MM_PER_PX_X       0.50f   /* 水平方向（x）单独给大一点，纠正更灵敏 */
@@ -1517,8 +1517,163 @@ static u8    s_switch_armed;      /* 1 = 已收到 T，正在等下一个物块进画面 */
 static u32   s_switch_cmd_tick;  /* 001_OK/002_OK 重发计时，防丢 */
 static u32   s_switch_frames;     /* 收到 T 时已经收到的坐标行数 */
 
+/*============================ 抓取/放置时锁轮 ============================*/
+/* 机械臂加速/急停时，整车会被惯性带得转一点。原来停车只调 Mecanum_Stop()，
+   而 MOTOR_STOP_SHORT_BRAKE = 0 时那是把电机悬空（滑行），静止时没有任何保持力，
+   所以车会被机械臂带歪。
+   这里用编码器做位置伺服：位置误差 -> 目标轮速 -> 轮速 PI -> PWM。轮速环直接沿用
+   CarPID 里调好的那套参数（前馈 0.42、KP 0.55、KI 1.10、速度低通 0.65、10ms 周期），
+   相当于把四个轮子当步进电机一样锁在原来的位置。
+   只在机械臂动作期间生效（看门狗式的状态判断在 Grab_Task / Place_Task 里）。 */
+#define HOLD_POS_KP            2.0f     /* 位置误差(mm) -> 目标轮速(mm/s)，太大容易来回摆 */
+#define HOLD_V_MAX             80.0f    /* 目标轮速上限 mm/s */
+#define HOLD_ERR_DEAD_MM       0.30f    /* 位置误差死区（约 1.5 个编码器计数），避免原地抖 */
+#define HOLD_WHEEL_KP          0.55f    /* 轮速环：和 CarPID 保持一致 */
+#define HOLD_WHEEL_KI          1.10f
+#define HOLD_WHEEL_I_LIMIT     220.0f
+#define HOLD_WHEEL_FF          0.42f
+#define HOLD_SPEED_LPF         0.65f
+#define HOLD_PERIOD_MS         10U      /* 控制周期，和 CarPID 一样 */
+
+static s32   s_hold_cnt[MOTOR_COUNT];   /* 锁轮目标：四个轮子的编码器计数 */
+static s32   s_hold_last[MOTOR_COUNT];  /* 上次采样的计数 */
+static float s_hold_vf[MOTOR_COUNT];    /* 滤波后的轮速（mm/s） */
+static float s_hold_i[MOTOR_COUNT];     /* 轮速环积分（mm/s·s） */
+static u8    s_hold_init[MOTOR_COUNT];  /* 1 = 该轮速度滤波已初始化 */
+static u32   s_hold_tick;               /* 上一次控制时刻 */
+static u8    s_hold_on;                 /* 1 = 锁轮中 */
+
+/* 放开锁轮：车要开始主动运动了（或者动作结束），下次静止时重新记目标 */
+static void Hold_Release(void)
+{
+    s_hold_on = 0U;
+}
+
+/* 把当前位置记成锁轮目标 */
+static void Hold_Capture(void)
+{
+    u8 i;
+
+    for (i = 0U; i < (u8)MOTOR_COUNT; i++)
+    {
+        s_hold_cnt[i]  = WheelEncoder_GetCount((MotorId_t)i);
+        s_hold_last[i] = s_hold_cnt[i];
+        s_hold_vf[i]   = 0.0f;
+        s_hold_i[i]    = 0.0f;
+        s_hold_init[i] = 0U;
+    }
+
+    s_hold_tick = Tick_Get();
+    s_hold_on   = 1U;
+}
+
+/* 每圈调一次：10ms 周期，位置误差 -> 目标轮速 -> 轮速 PI -> PWM */
+static void Hold_Task(void)
+{
+    u8    i;
+    u32   dt_ms;
+    float dt;
+    s32   cnt;
+    float raw;
+    float err_mm;
+    float v_target;
+    float e;
+    float i_new;
+    float i_term;
+    float out;
+
+    if (s_hold_on == 0U)
+    {
+        Hold_Capture();
+        return;
+    }
+
+    dt_ms = Tick_Elapsed(s_hold_tick);
+    if (dt_ms < HOLD_PERIOD_MS)
+    {
+        return;                     /* 还没到控制周期 */
+    }
+    s_hold_tick = Tick_Get();
+    dt = (float)dt_ms / 1000.0f;
+
+    for (i = 0U; i < (u8)MOTOR_COUNT; i++)
+    {
+        cnt = WheelEncoder_GetCount((MotorId_t)i);
+
+        /* 轮速：计数差 -> mm/s，再做低通 */
+        raw = ((float)(cnt - s_hold_last[i])) *
+              (WHEEL_CIRCUM_MM / ENCODER_COUNTS_PER_REV) / dt;
+        s_hold_last[i] = cnt;
+
+        if (s_hold_init[i] == 0U)
+        {
+            s_hold_vf[i]   = raw;
+            s_hold_init[i] = 1U;
+        }
+        else
+        {
+            s_hold_vf[i] += HOLD_SPEED_LPF * (raw - s_hold_vf[i]);
+        }
+
+        /* 位置误差 -> 目标轮速（误差小就停，别为编码器噪声出力） */
+        err_mm = ((float)(s_hold_cnt[i] - cnt)) *
+                 (WHEEL_CIRCUM_MM / ENCODER_COUNTS_PER_REV);
+
+        if ((err_mm < HOLD_ERR_DEAD_MM) && (err_mm > -HOLD_ERR_DEAD_MM))
+        {
+            v_target = 0.0f;
+        }
+        else
+        {
+            v_target = HOLD_POS_KP * err_mm;
+            if (v_target > HOLD_V_MAX)  { v_target = HOLD_V_MAX; }
+            if (v_target < -HOLD_V_MAX) { v_target = -HOLD_V_MAX; }
+        }
+
+        /* 轮速 PI + 前馈，参数和 CarPID 里的一致 */
+        e      = v_target - s_hold_vf[i];
+        i_new  = s_hold_i[i] + e * dt;
+        i_term = HOLD_WHEEL_KI * i_new;
+
+        if (i_term > HOLD_WHEEL_I_LIMIT)
+        {
+            i_term =  HOLD_WHEEL_I_LIMIT;
+            i_new  =  HOLD_WHEEL_I_LIMIT / HOLD_WHEEL_KI;
+        }
+        else if (i_term < -HOLD_WHEEL_I_LIMIT)
+        {
+            i_term = -HOLD_WHEEL_I_LIMIT;
+            i_new  = -HOLD_WHEEL_I_LIMIT / HOLD_WHEEL_KI;
+        }
+        s_hold_i[i] = i_new;
+
+        out = HOLD_WHEEL_FF * v_target + HOLD_WHEEL_KP * e + i_term;
+
+        if (out > (float)MOTOR_SPEED_MAX)  { out = (float)MOTOR_SPEED_MAX; }
+        if (out < -(float)MOTOR_SPEED_MAX) { out = -(float)MOTOR_SPEED_MAX; }
+
+        Motor_SetSpeed((MotorId_t)i, (s16)out);
+    }
+}
+
+/* 抓取/放置任务每圈调一次：CarPID 没在动就锁轮，在动就放开 */
+static void Hold_Service(void)
+{
+    if (CarPID_GetState() != CARPID_RUNNING)
+    {
+        Hold_Task();
+    }
+    else
+    {
+        Hold_Release();
+    }
+}
+
+
 static void Grab_Reset(void)
 {
+    Hold_Release();
+
     s_grab_state  = GRAB_IDLE;
     s_grab_openloop = 0U;
     s_grab_seg    = 0U;
@@ -2004,10 +2159,16 @@ static u8 Grab_TurnBack(void)
 static u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
 {
 
-    /* 抓取/等待期间车必须静止：没有 PID 动作在跑时主动刹车 */
-    if (CarPID_GetState() != CARPID_RUNNING)
+    /* 锁轮只在机械臂动作期间开：视觉对位、抓完回正都是 CarPID 在主动挪车，
+       这段时间放开，免得和纠正逻辑打架（车会被顶得来回走）。 */
+    if ((s_grab_state == GRAB_ALIGN) || (s_grab_state == GRAB_TURN_BACK) ||
+        (s_grab_state == GRAB_IDLE) || (s_grab_state == GRAB_DONE))
     {
-        Mecanum_Stop();
+        Hold_Release();
+    }
+    else
+    {
+        Hold_Service();    /* 机械臂在动：CarPID 没在跑就锁轮 */
     }
     switch (s_grab_state)
     {
@@ -2364,6 +2525,8 @@ static u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
             /* 下一次到原料区还要重新走一遍，
                不能一直停在 DONE，否则第二次抓取会被直接跳过 */
             s_grab_state = GRAB_IDLE;
+            Hold_Release();
+            Mecanum_Stop();
             return 1U;
 
         default:
@@ -2454,6 +2617,8 @@ static void Grab_ShowDebug(void)
    返回 1 = 放置+回收完成，或超时/动作次数上限结束 */
 static void Place_Reset(void)
 {
+    Hold_Release();
+
     s_place_started    = 0U;
     s_place_moves      = 0U;
     s_place_have_prev  = 0U;
@@ -2569,7 +2734,7 @@ static SeqAction_t actions[] =
     { ACT_SERVO1,   242.0f },  /* 第 8 条：1 号舵机 -> 242° */
     { ACT_STEPPER2, -1.4f },   /* 第 9 条：步进电机 2 反转 1.4 圈 */
     { ACT_STEPPER1, -1.0f },   /* 第 10 条：步进电机 1 反转 1.0 圈 */
-    { ACT_SERVO3,   40.0f },   /* 第 11 条：3 号舵机 -> 40° */
+    { ACT_SERVO3,   50.0f },   /* 第 11 条：3 号舵机 -> 50° */
     { ACT_STEPPER1, +1.0f },   /* 第 12 条：电机 1 回升到第 10 条下降前 */
     { ACT_STEPPER2, +1.4f },   /* 第 13 条：电机 2 回到原来的角度（抵消第 9 条的 -1.4） */
     { ACT_SERVO1,   70.0f },   /* 第 14 条：1 号舵机 -> 70° */
@@ -2580,7 +2745,7 @@ static SeqAction_t actions[] =
     { ACT_SERVO1,   242.0f },  /* 第 19 条：1 号舵机 -> 242° */
     { ACT_STEPPER2, -1.5f },   /* 第 20 条：步进电机 2 反转 1.5 圈 */
     { ACT_STEPPER1, -1.0f },   /* 第 21 条：步进电机 1 反转 1.0 圈 */
-    { ACT_SERVO3,   40.0f },   /* 第 22 条：3 号舵机 -> 40° */
+    { ACT_SERVO3,   50.0f },   /* 第 22 条：3 号舵机 -> 50° */
     { ACT_STEPPER1, +1.0f },   /* 第 23 条：电机 1 回升到第 21 条下降前 */
     { ACT_STEPPER2, +1.5f },   /* 第 24 条：电机 2 回到原来的角度 */
     { ACT_SERVO1,   70.0f },   /* 第 25 条：1 号舵机 -> 70° */
@@ -2591,7 +2756,7 @@ static SeqAction_t actions[] =
     { ACT_SERVO1,   242.0f },  /* 第 30 条：1 号舵机 -> 242°（同第 8 条） */
     { ACT_STEPPER2, -1.5f },   /* 第 31 条：步进电机 2 反转 1.5 圈 */
     { ACT_STEPPER1, -1.0f },   /* 第 32 条：步进电机 1 反转 1.0 圈（同第 10 条） */
-    { ACT_SERVO3,   40.0f },   /* 第 33 条：3 号舵机 -> 40°（同第 11 条） */
+    { ACT_SERVO3,   50.0f },   /* 第 33 条：3 号舵机 -> 50°（同第 11 条） */
     { ACT_STEPPER1, +1.0f },   /* 第 34 条：电机 1 回升（同第 12 条） */
     { ACT_STEPPER2, +1.5f },   /* 第 35 条：电机 2 回到原来的角度 */
     { ACT_SERVO1,   70.0f },   /* 第 36 条：1 号舵机 -> 70°（同第 14 条，最后一条） */
@@ -2627,7 +2792,7 @@ static const SeqAction_t s_place_ring1_actions[] =
     { ACT_STEPPER1, -1.1f },                /* 4. 步进1 -1.1 圈 */
     { ACT_SERVO3,   0.0f },                 /* 5. 3号舵机 -> 0° */
     { ACT_STEPPER1, 1.1f },                 /* 6. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   125.0f },                /* 7. 1号舵机 -> 125° */
+    { ACT_SERVO1,   119.0f },                /* 7. 1号舵机 -> 119° */
     { ACT_STEPPER2, 1.1f },                 /* 8. 步进2 +1.1 圈 */
     { ACT_STEPPER1, -3.28f },               /* 9. 步进1 -3.28 圈 */
     { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
@@ -2674,7 +2839,7 @@ static const SeqAction_t s_place_recover_ring2_actions[] =
 /* 圆环1的回收动作；2号舵机在放置角度基础上 */
 static const SeqAction_t s_place_recover_ring1_actions[] =
 {
-    { ACT_SERVO1,   125.0f },                /* 1. 1号舵机 -> 125° */
+    { ACT_SERVO1,   119.0f },                /* 1. 1号舵机 -> 119° */
     { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机 -> 上一次角度 +90°（按顺序覆盖） */
     { ACT_STEPPER2, 1.1f },                 /* 3. 步进2 +1.1 圈 */
     { ACT_STEPPER1, -3.28f },               /* 4. 步进1 -3.28 圈 */
@@ -2759,10 +2924,7 @@ static u8 Place_WaitBusy(void)
 /* 测试模式：不跑三圆对位，直接按给定动作表执行 */
 static u8 Place_RunActions(const SeqAction_t *acts, u8 count, const SeqParams_t *p)
 {
-    if (CarPID_GetState() != CARPID_RUNNING)
-    {
-        Mecanum_Stop();
-    }
+    Hold_Service();        /* 没在动就锁轮，在动就放开 */
 
     if (s_place_act_busy != 0U)
     {
@@ -2876,10 +3038,15 @@ static u8 Place_Task(const SeqParams_t *p)
     float ang;
     float aerr;
 
-    /* 对位/等待数据时车要静止：没有 PID 动作在跑时主动刹车 */
-    if (CarPID_GetState() != CARPID_RUNNING)
+    /* 锁轮只在放置动作阶段开：对位阶段（s_place_phase == 0）是 CarPID 在挪车，
+       这段时间放开，免得和纠正逻辑打架。 */
+    if (s_place_phase == 0U)
     {
-        Mecanum_Stop();
+        Hold_Release();
+    }
+    else
+    {
+        Hold_Service();
     }
 
     if (s_place_started == 0U)
@@ -2906,6 +3073,8 @@ static u8 Place_Task(const SeqParams_t *p)
                                 ? PLACE_ORDER_COUNT
                                 : (2U * PLACE_ORDER_COUNT)))
         {
+            Hold_Release();
+            Mecanum_Stop();
             return 1U;   /* 批次不在这里切：s_place_round 在每次原料抓取时按批次设好 */
         }
 
@@ -3662,15 +3831,9 @@ int main(void)
 
                     /* 对位+放置完成后继续沿路线走（取料 / 暂存区 / 回启停区） */
                     Place_Reset();
-                    if (Nav_ActionIsStore() != 0U)
-                    {
-                        s_place_turning_back = 1U;   /* 暂存区：先回正车头再走 */
-                    }
-                    else
-                    {
-                        /* 粗加工区：不回正，直接按当前车头走，后面导航自己转 90 度 */
-                        Nav_ActionDone();
-                    }
+                    /* 暂存区和粗加工区一样：放完不再“转回正”，
+                       直接以当前车头作为新的绝对角度继续，导航下一站会重新锚定。 */
+                    Nav_ActionDone();
                 }
                 }
             }

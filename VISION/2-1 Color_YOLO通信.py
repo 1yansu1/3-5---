@@ -452,7 +452,7 @@ RING_LR_MIN_PX    = 500.0  # 1、3 号圆中心距至少 500 像素；小于它�
 
 # 对位目标：与 STM32 的 PLACE_TARGET_X/Y 保持一致（中间圆环应压到画面这个点）
 RING_ALIGN_TX = 325
-RING_ALIGN_TY = 227
+RING_ALIGN_TY = 229
 last_blob_ms   = 0.0
 last_rings_blob = [None, None, None]
 
