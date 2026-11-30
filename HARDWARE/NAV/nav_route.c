@@ -32,7 +32,7 @@ static const NavStartZone_t s_start_zones[] =
     { 44U,          44U,          (s16)NAV_START_HEADING, 250, 1U }   /* 启停区 2 */
 };
 
-#define NAV_LINE_SPEED          420     /* 直行速度 mm/s */
+#define NAV_LINE_SPEED          550     /* 直行速度 mm/s */
 #define NAV_TURN_SPEED          280     /* 原地转弯速度 mm/s */
 
 /* 直线距离整体放大百分比：真车会打滑、实际走不到编码器算的距离，
@@ -83,7 +83,7 @@ static const NavStartZone_t s_start_zones[] =
 
 /* 启停区 2 出发、转弯后往二维码板那段直行：A* 算出来是 750mm，
    实测车停得离板还差一截，这里单独补。按现场量到的差值调这个数。 */
-#define NAV_ZONE2_QR_EXTRA_MM      300
+#define NAV_ZONE2_QR_EXTRA_MM      100
 
 /* 每个点位默认停多久（ms）。原料区抓取 / 粗加工区对位会等动作完成，
    完成后 Nav_ActionDone() 跳过剩余等待；其余点位只按这个时间停车。 */

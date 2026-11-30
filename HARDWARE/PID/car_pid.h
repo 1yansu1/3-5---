@@ -92,7 +92,7 @@
 #define CAR_PID_TURN_TIMEOUT_MS  15000U   /* 定角超时 */
 
 /*===================== 速度参数（对外单位 mm/s） =====================*/
-#define CAR_PID_SPEED_MAX        500.0f   /* speed 参数上限 */
+#define CAR_PID_SPEED_MAX        600.0f   /* speed 参数上限（巡航 550 要留余量） */
 #define CAR_PID_MIN_SPEED_MM_S   60.0f    /* 距离外环的最低前进速度，太低会推不动 */
 
 /*===================== 横移标定 =====================*/

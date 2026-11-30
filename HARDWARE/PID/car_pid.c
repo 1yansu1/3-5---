@@ -279,13 +279,13 @@ static void CarPID_Output(float vx_mms, float vy_mms, float w_ccw_mms, float dt)
     float out;
     u8    i;
 
-    /* Mecanum_Mix 和 Motor_SetSpeed 的量程都是 ±500，先限住 */
-    if (vx_mms > (float)MOTOR_SPEED_MAX)   { vx_mms = (float)MOTOR_SPEED_MAX; }
-    if (vx_mms < -(float)MOTOR_SPEED_MAX)  { vx_mms = -(float)MOTOR_SPEED_MAX; }
-    if (vy_mms > (float)MOTOR_SPEED_MAX)   { vy_mms = (float)MOTOR_SPEED_MAX; }
-    if (vy_mms < -(float)MOTOR_SPEED_MAX)  { vy_mms = -(float)MOTOR_SPEED_MAX; }
-    if (w_ccw_mms > (float)MOTOR_SPEED_MAX)  { w_ccw_mms = (float)MOTOR_SPEED_MAX; }
-    if (w_ccw_mms < -(float)MOTOR_SPEED_MAX) { w_ccw_mms = -(float)MOTOR_SPEED_MAX; }
+    /* Mecanum_Mix 按 ±MECANUM_MIX_MAX（600）混控，Motor_SetSpeed 仍按 ±500 限输出 */
+    if (vx_mms > (float)CAR_PID_SPEED_MAX)   { vx_mms = (float)CAR_PID_SPEED_MAX; }
+    if (vx_mms < -(float)CAR_PID_SPEED_MAX)  { vx_mms = -(float)CAR_PID_SPEED_MAX; }
+    if (vy_mms > (float)CAR_PID_SPEED_MAX)   { vy_mms = (float)CAR_PID_SPEED_MAX; }
+    if (vy_mms < -(float)CAR_PID_SPEED_MAX)  { vy_mms = -(float)CAR_PID_SPEED_MAX; }
+    if (w_ccw_mms > (float)CAR_PID_SPEED_MAX)  { w_ccw_mms = (float)CAR_PID_SPEED_MAX; }
+    if (w_ccw_mms < -(float)CAR_PID_SPEED_MAX) { w_ccw_mms = -(float)CAR_PID_SPEED_MAX; }
 
     vx   = (s16)vx_mms;
     vy   = (s16)vy_mms;

@@ -44,7 +44,7 @@ void Mecanum_Mix(s16 vx, s16 vy, s16 w, s16 *out)
     v[3] = (s32)vx - vy - turn;     /* 右上 MOTOR_rightup   */
 
     /* 归一化：三个量一起给（比如 vx=300、vy=300）会算到 600，
-       超过 MOTOR_SPEED_MAX 就按最大的那个等比缩小，方向比例不变 */
+       超过 MECANUM_MIX_MAX 就按最大的那个等比缩小，方向比例不变 */
     max = 0;
     for (i = 0U; i < 4U; i++)
     {
@@ -55,11 +55,11 @@ void Mecanum_Mix(s16 vx, s16 vy, s16 w, s16 *out)
         }
     }
 
-    if (max > (s32)MOTOR_SPEED_MAX)
+    if (max > (s32)MECANUM_MIX_MAX)
     {
         for (i = 0U; i < 4U; i++)
         {
-            v[i] = v[i] * (s32)MOTOR_SPEED_MAX / max;
+            v[i] = v[i] * (s32)MECANUM_MIX_MAX / max;
         }
     }
 
