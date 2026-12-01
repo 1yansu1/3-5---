@@ -126,7 +126,10 @@ const u8    g_stepper_auto_correct  = STEPPER_AUTO_CORRECT;
    动作表 actions[] 在 main() 里，执行顺序就是数组顺序。 */
 
 /* 步进电机速度（Hz）。跑太快丢步/堵转就调小，太慢就调大 */
-#define GRAB_STEP_FREQ_HZ       9000U
+#define GRAB_STEP_FREQ_HZ       12000U
+/* 1 号步进是竖直上下运动，快了整车的反作用力和俯仰会把车架震起来，
+   单独限速；2 号步进（水平/旋转）仍用上面的 12000。震就再往下调。 */
+#define GRAB_STEP1_FREQ_HZ      10000U
 
 /* 上电时三个舵机的初始角 */
 #define GRAB_SERVO1_INIT_DEG    280.0f   /* 1 号舵机上电初始角 243°（PD12） */
@@ -145,6 +148,7 @@ const u8    g_stepper_auto_correct  = STEPPER_AUTO_CORRECT;
 
 /* 每条舵机动作后等多久再执行下一条（ms），让舵机转到位；
    步进动作内部是阻塞的，转完才返回，不需要额外等 */
+#define VISION_SERVO_GAP_FAST_MS 250U  /* 3号舵机只转 40~100 度，250ms 就到位 */
 #define VISION_SERVO_GAP_MS     350U
 
 /* 动作表循环：前 4 下只跑一次，之后从第 5 下开始循环，共 3 轮 */
@@ -1050,7 +1054,7 @@ static void KeySeq_DoAction(const SeqParams_t *p, const SeqAction_t *a)
         }
 
         case ACT_STEPPER1:
-            (void)Stepper_TurnRevs(STEPPER_AXIS_1, a->value, p->step_freq_hz, 0);
+            (void)Stepper_TurnRevs(STEPPER_AXIS_1, a->value, GRAB_STEP1_FREQ_HZ, 0);
             break;
 
         case ACT_STEPPER2:
@@ -1336,12 +1340,13 @@ static u8 KeySeq_Task(const SeqParams_t *p,
 #define PLACE_STILL_MS          250U    /* 连续 250ms 不动才认为停稳 */
 #define PLACE_TOTAL_TIMEOUT_MS  180000U /* 连续纠正直到对准：总超时只防跑飞 */
 #define PLACE_ALIGN_FALLBACK_MS 12000U  /* 对位超过 12 秒仍未完成：中间圆环有效就直接进入放置，避免卡死不动作 */
+#define PLACE_SERVO_GAP_FAST_MS 450U    /* 3号舵机只转 40~50 度，450ms 就到位 */
 #define PLACE_SERVO_GAP_MS      700U    /* 放置动作每个舵机后等它到位（ms），2号舵机要转180° */
 #define PLACE_TURN_DIR_INIT     (-1)    /* 倾角为正时先按这个方向转，反了自动翻 */
 #define PLACE_Y_DIR_INIT        (-1)    /* 上下（画面 y）纠正方向：实车反了就改这里 */
 #define PLACE_SERVO2_FIRST_DEG  17.0f   /* 第 2/3 个放置的基准：17° */
-#define PLACE_SERVO2_STEP_DEG   90.0f   /* 之后每后一个 +90° */
-#define PLACE_SERVO2_START_DEG  15.0f   /* 第一个放置的：2号舵机 15°（原来 17°） */
+#define PLACE_SERVO2_STEP_DEG   90.0f   /* 之后每后一个 +90° */ 
+#define PLACE_SERVO2_START_DEG  13.0f   /* 第一个放置的：2号舵机 13°（原来 17°） */
 /* 第 idx 个圆环对应的 2 号舵机角度：idx=0 用 15°，之后仍是 17+90*idx（107、197） */
 #define PLACE_SERVO2_DEG(idx) \
     (((idx) == 0U) ? PLACE_SERVO2_START_DEG : \
@@ -1439,6 +1444,7 @@ static u8  s_grab_end;          /* 本段最后一个动作下标 */
 static u8  s_grab_busy;         /* 1 = 正在等步进转完 / 舵机间隙 */
 static u8  s_grab_axis;         /* 1 = 轴 1，2 = 轴 2，0 = 舵机 */
 static u32 s_grab_tick;         /* 舵机等待计时 */
+static u32 s_grab_servo_gap_ms = VISION_SERVO_GAP_MS;   /* 本次舵机动作等多久 */
 static s16 s_still_x;           /* 静止判定的基准坐标 */
 static s16 s_still_y;
 static u32 s_still_tick;
@@ -1502,6 +1508,7 @@ static u8  s_place_yaw_ok;         /* 1 = 角度已经记录 */
 static u8  s_place_tb_started;     /* 1 = 回正动作已经启动 */
 static u8  s_place_turning_back;   /* 1 = 机械臂做完，正在把车头转回去 */
 static u32 s_place_act_tick;   /* 舵机动作开始时刻 */
+static u32 s_place_servo_gap_ms = PLACE_SERVO_GAP_MS;  /* 本次舵机动作等多久 */
 static s32 s_align_prev_err;    /* 上一次修正前的误差 */
 static u8  s_align_have_prev;   /* 1 = 有上一次误差记录 */
 static u8  s_align_started;    /* 0 = 刚进对位，要先给摄像头发 ALL */
@@ -2038,9 +2045,11 @@ static u8 Grab_AtRefPoint(void)
 /* 执行一条动作：步进要等转完，舵机要等 VISION_SERVO_GAP_MS */
 static void Grab_DoAction(const SeqParams_t *p, const SeqAction_t *a)
 {
-    u8 kind;
+    u8    kind;
+    float prev3;
 
-    kind = a->kind;
+    prev3 = Servo_GetAngle(SERVO_3);   /* 动作前的角度，用来按转角给等待时间 */
+    kind  = a->kind;
     KeySeq_DoAction(p, a);
 
     s_grab_tick = Tick_Get();
@@ -2056,7 +2065,25 @@ static void Grab_DoAction(const SeqParams_t *p, const SeqAction_t *a)
     }
     else
     {
-        s_grab_axis = 0U;           /* 舵机：等一个固定间隙 */
+        s_grab_axis = 0U;           /* 舵机：等它转到位 */
+        if (kind == ACT_SERVO3)
+        {
+            float d = a->value - prev3;
+
+            if (d < 0.0f) { d = -d; }
+
+            /* 按实际转角给等待：50 度以内 250ms，再多每度加 2ms。
+               第一次抓取要从 100 度夹到 15 度，固定 250ms 时手还没夹住步进就抬了 */
+            s_grab_servo_gap_ms = VISION_SERVO_GAP_FAST_MS;
+            if (d > 50.0f)
+            {
+                s_grab_servo_gap_ms += (u32)((d - 50.0f) * 2.0f);
+            }
+        }
+        else
+        {
+            s_grab_servo_gap_ms = VISION_SERVO_GAP_MS;
+        }
     }
 }
 
@@ -2072,7 +2099,7 @@ static u8 Grab_WaitBusy(void)
         return (Stepper_IsBusy(STEPPER_AXIS_2) != 0U) ? 1U : 0U;
     }
 
-    return (Tick_Elapsed(s_grab_tick) < VISION_SERVO_GAP_MS) ? 1U : 0U;
+    return (Tick_Elapsed(s_grab_tick) < s_grab_servo_gap_ms) ? 1U : 0U;
 }
 
 /* 把二维码里的一组顺序发给摄像头：SETxxx\n */
@@ -2903,6 +2930,8 @@ static void Place_DoAction(const SeqParams_t *p, const SeqAction_t *a)
     else
     {
         s_place_act_axis = 0U;      /* 舵机：等固定间隙 */
+        if (kind == ACT_SERVO3) { s_place_servo_gap_ms = PLACE_SERVO_GAP_FAST_MS; }
+        else                    { s_place_servo_gap_ms = PLACE_SERVO_GAP_MS; }
     }
 }
 
@@ -2918,7 +2947,7 @@ static u8 Place_WaitBusy(void)
         return (Stepper_IsBusy(STEPPER_AXIS_2) != 0U) ? 1U : 0U;
     }
 
-    return (Tick_Elapsed(s_place_act_tick) < PLACE_SERVO_GAP_MS) ? 1U : 0U;
+    return (Tick_Elapsed(s_place_act_tick) < s_place_servo_gap_ms) ? 1U : 0U;
 }
 
 /* 测试模式：不跑三圆对位，直接按给定动作表执行 */
