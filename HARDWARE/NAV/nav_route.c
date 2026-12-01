@@ -167,6 +167,7 @@ typedef enum
     NAV_ST_WAIT_DRIVE,
     NAV_ST_FACE,
     NAV_ST_PAUSE,
+    NAV_ST_QR_BACK,       /* 启停区2：扫码后转回到达时的角度 */
     NAV_ST_DONE,
     NAV_ST_ERROR
 } NavState_t;
@@ -190,6 +191,10 @@ static u8  s_action_skip = 0U;   /* 1 = 动作做完了，不用再等 pause_ms */
 static float s_turn_extra_deg = 0.0f;  /* 下一次 Nav_StartTurn 的额外补偿，度 */
 static s16 s_turn_speed_use   = (s16)NAV_TURN_SPEED;  /* 下一次 Nav_StartTurn 用的转速，转过一次就复位 */
 static u8  s_qr_ready = 0U;     /* 1 = 已收到二维码内容，二维码位不用等 */
+static u8    s_qr_back_ok = 0U;        /* 1 = 扫完码要转回到达时的角度 */
+static u8    s_qr_back_started = 0U;   /* 1 = 回转动作已启动 */
+static float s_qr_back_yaw = 0.0f;     /* 到达二维码停稳时的 yaw */
+static s16   s_qr_back_heading = 0;    /* 那个 yaw 对应的场地角度 */
 static u8  s_turn_reanchor = 0U; /* 1 = 这一脚转完，把当前车头重新当成绝对角度 */
 static u8  s_turn_verify_wait = 0U; /* 1 = 转完后正在等停稳再量一次 */
 static u8  s_turn_verify_cnt  = 0U; /* 已经补过几次小修正 */
@@ -525,6 +530,8 @@ void Nav_Start(void)
     s_after_turn     = 0U;
     s_turn_speed_use = (s16)NAV_TURN_SPEED;
     s_turn_reanchor  = 0U;
+    s_qr_back_ok      = 0U;
+    s_qr_back_started = 0U;
     s_turn_verify_done_ref  = 0U;
 
     /* 开机基准：这一刻车头朝 NAV_START_HEADING，记下对应绝对 yaw。 */
@@ -959,6 +966,13 @@ void Nav_Task(void)
                 }
                 else
                 {
+                    /* 启停区2：进二维码位时先记下当前车头，扫完码要转回这个角度 */
+                    if ((s_start_idx == 1U) && (stop->action == NAV_ACT_QR))
+                    {
+                        s_qr_back_yaw     = CarPID_GetYaw();
+                        s_qr_back_heading = s_heading;
+                        s_qr_back_ok      = 1U;
+                    }
                     Nav_StartTurn(stop->heading, NAV_ST_PAUSE);
                 }
             }
@@ -986,8 +1000,70 @@ void Nav_Task(void)
                 (Tick_Elapsed(s_pause_tick) >= stop->pause_ms))
             {
                 s_action_skip = 0U;
+                /* 启停区2：扫完码先转回到达时的角度，再继续后面的路线 */
+                if (s_qr_back_ok != 0U)
+                {
+                    s_qr_back_started = 0U;
+                    Nav_SetState(NAV_ST_QR_BACK);
+                }
+                else
+                {
+                    s_stop_idx++;
+                    Nav_SetState(NAV_ST_PLAN);
+                }
+            }
+            break;
+
+        case NAV_ST_QR_BACK:
+            /* 启停区2专用：扫码时车头转向了二维码板，扫完先转回到达时
+               记下的那个绝对角度，后面的路线继续以它当基准，
+               这样扫码那一转准不准都不会带进后面的直行里。 */
+            if (s_qr_back_started == 0U)
+            {
+                float d = s_qr_back_yaw - CarPID_GetYaw();
+                float mag;
+                float cancel = 0.0f;
+
+                while (d > 180.0f)  { d -= 360.0f; }
+                while (d < -180.0f) { d += 360.0f; }
+
+                if ((d < 0.2f) && (d > -0.2f))
+                {
+                    /* 已经在记录的角度上：不用转，直接继续 */
+                    s_heading    = s_qr_back_heading;
+                    s_qr_back_ok = 0U;
+                    s_stop_idx++;
+                    Nav_SetState(NAV_ST_PLAN);
+                    break;
+                }
+
+                /* 回转按绝对角度回，不加转弯补偿 */
+                mag = (d > 0.0f) ? d : -d;
+                if (mag > 135.0f)     { cancel = -CAR_PID_TURN_TRIM_BIG_DEG; }
+                else if (mag > 10.0f) { cancel = -CAR_PID_TURN_TRIM_DEG; }
+
+                if (CarPID_TurnAngleExtra(d, (s16)NAV_TURN_SPEED, cancel) == 0U)
+                {
+                    Nav_SetState(NAV_ST_ERROR);
+                }
+                else
+                {
+                    s_qr_back_started = 1U;
+                }
+            }
+            else if (cs == CARPID_DONE)
+            {
+                s_heading         = s_qr_back_heading;
+                s_qr_back_ok      = 0U;
+                s_qr_back_started = 0U;
                 s_stop_idx++;
                 Nav_SetState(NAV_ST_PLAN);
+            }
+            else if ((cs == CARPID_TIMEOUT) ||
+                     (cs == CARPID_ERROR) ||
+                     (cs == CARPID_ABORTED))
+            {
+                Nav_SetState(NAV_ST_ERROR);
             }
             break;
 
@@ -1011,6 +1087,7 @@ static const char *Nav_StateName(u8 st)
         case NAV_ST_WAIT_DRIVE: return "GO  ";
         case NAV_ST_FACE:       return "FACE";
         case NAV_ST_PAUSE:      return "STOP";
+        case NAV_ST_QR_BACK:    return "BACK";
         case NAV_ST_DONE:       return "DONE";
         default:                return "ERR ";
     }
