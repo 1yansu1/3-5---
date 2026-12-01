@@ -182,6 +182,7 @@ void Motor_SetCcr(MotorId_t id,u16 ccr);        /* 直接写 CCR（0 ~ 500），绕开倒
 void Motor_SetSpeed(MotorId_t id,s16 speed);    /* 带符号速度，负 = 往后，0 = 刹车 */
 void Motor_Brake(MotorId_t id);                 /* 该路刹车（两个方向脚都拉低） */
 void Motor_BrakeAll(void);                      /* 四路一起刹车 */
+void Motor_ShortBrakeAll(void);                /* 四路一起短路制动，转弯停稳用 */
 void Motor_ShortBrake(MotorId_t id);            /* 短路制动（两根输入都拉高）：锁轮时用，停住也有保持力 */
 
 #endif

@@ -271,3 +271,12 @@ void Motor_ShortBrake(MotorId_t id)
 		default: break;
 	}
 }
+
+/* 四路一起短路制动：转弯到位后停稳阶段用，比松开滑行止得准 */
+void Motor_ShortBrakeAll(void)
+{
+	Motor_ShortBrake(MOTOR_leftup);
+	Motor_ShortBrake(MOTOR_leftdown);
+	Motor_ShortBrake(MOTOR_rightdown);
+	Motor_ShortBrake(MOTOR_rightup);
+}

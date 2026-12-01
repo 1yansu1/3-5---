@@ -126,8 +126,8 @@
 #define CAR_PID_SLOW_ZONE_MM     120.0f   /* 离目标这么近时 main.c 就别刷屏了 */
 
 /*===================== 定角参数 =====================*/
-#define CAR_PID_TURN_TOL_DEG     2.0f     /* 角度误差小于它，且角速度够小，就算到位 */
-#define CAR_PID_TURN_RATE_TOL    2.0f    /* 到位判定的角速度阈值，度/秒 */
+#define CAR_PID_TURN_TOL_DEG     1.2f     /* 角度误差小于它，且角速度够小，就算到位 */
+#define CAR_PID_TURN_RATE_TOL    1.2f    /* 到位判定的角速度阈值，度/秒 */
 #define CAR_PID_TURN_SLOW_DEG    30.0f    /* 离目标这么近时 main.c 就别刷屏了 */
 #define CAR_PID_TURN_SLOW_W     80.0f   /* 目标 30 度内限速 mm/s，太小最后一段太慢 */
 #define CAR_PID_TURN_DECEL_DEG   70.0f   /* 离目标这么多度就开始按比例收速，提前减速防冲过头 */
@@ -135,20 +135,19 @@
 #define CAR_PID_TURN_FINE_W      60.0f   /* 最后 8 度的差速上限 mm/s（40 太小，静摩擦会停在半路） */
 #define CAR_PID_TURN_ACCEL_MM_S2 1200.0f  /* 转弯差速指令加速斜坡 mm/s^2；0 = 不限制 */
 #define CAR_PID_TURN_SETTLE_MS     300U   /* 到位后先主动刹住等这么久，再判断最终误差 */
-#define CAR_PID_TURN_FINAL_TOL_DEG 0.5f   /* 停稳后允许的最终误差 */
-#define CAR_PID_TURN_MIN_ERR_DEG 0.5f     /* 误差大于这个角度就保底给最小速度，防止卡住少转 */
+#define CAR_PID_TURN_FINAL_TOL_DEG 0.4f   /* 停稳后允许的最终误差 */
+#define CAR_PID_TURN_MIN_ERR_DEG 0.4f     /* 误差大于这个角度就保底给最小速度，防止卡住少转 */
 #define CAR_PID_TURN_MIN_W       40.0f    /* 上面那个最小差速，mm/s */
 
-/* 转弯补偿：每次转弯"提前"停下这么多度，用来抵消真车每次都多转一点。
-   比如每次 90 度都多转 2 度，就填 2.0；改大 = 转得更少。
+/* 转弯补偿：正值 = 多转，负值 = 少转，单位度。
+   每次转 90 度都少转 2 度，就填 -2.0；多转 2 度就填 +2.0。
    只对 |角度| > 10 度的正常导航转弯生效，小角度修正不补。
    如果 180 度多转的量差不多是 90 度的两倍，那是比例误差，
    改上面的 CAR_PID_YAW_SCALE 更合适。0 = 不补偿 */
-#define CAR_PID_TURN_TRIM_DEG    -0.3f   /* 负值 = 多转这么多度，抵消“停在容差近边”的少量少转 */
-/* 大角度转弯（>135 度，主要是 180 度）单独补偿。
-   正值 = 少转，负值 = 多转。以前填 0.8（少转），新 IMU 下会明显转不到位，
-   现在填 0（暂时关闭）；测 180 度不补偿的效果，多转就往正数调，少转就往负数调。 */
-#define CAR_PID_TURN_TRIM_BIG_DEG  0.0f
+#define CAR_PID_TURN_TRIM_DEG    +0.3f   /* 小角度多转 0.3 度，抵消“停在容差近边”的少量少转 */
+/* 大角度转弯（>135 度，主要是 180 度）单独补偿，符号同上：正值 = 多转，负值 = 少转。
+   实测 180 度偏多，填 -1.0 少转 1 度；还多就往 -1.5/-2.0 调，少转了就回 -0.5。 */
+#define CAR_PID_TURN_TRIM_BIG_DEG  -1.0f
 
 /*===================== yaw 方向 =====================*/
 /* +1 = IMU 平放（Z 轴朝上），逆时针 yaw 增大；装反了就改成 -1。
@@ -159,7 +158,7 @@
 /* yaw 比例系数：如果实车每次转 90° 都固定多转/少转同一个比例，改这里。
    例如命令 90° 实际转了 92°：填 92.0f / 90.0f = 1.022。
    当前取 1.02（IMU 实测少报约 2%，转 180 度需要这个补偿）。
-   如果 180 度还是多转，把 CAR_PID_TURN_TRIM_BIG_DEG 填 0.5~1.0（正值 = 少转）。 */
+   如果 180 度还是多转，把 CAR_PID_TURN_TRIM_BIG_DEG 填 -0.5~-1.0（负值 = 少转）。 */
 #define CAR_PID_YAW_SCALE        1.00f
 
 

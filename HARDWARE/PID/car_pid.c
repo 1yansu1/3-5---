@@ -603,14 +603,14 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
 
     /* ---- 到位判定：先主动刹住，等惯性走完再看最终误差 ----
        原来一满足容差就直接 Mecanum_Stop()，轮子的惰性还会带着多转一点。
-       现在先把轮子目标速度设 0 刹 CAR_PID_TURN_SETTLE_MS，
+       现在直接把四轮短路制动 CAR_PID_TURN_SETTLE_MS，
        停稳后误差超过 FINAL_TOL 就放开 PID 往回修。 */
     if (s_turn_settle == 1U)
     {
         if (Tick_Elapsed(s_turn_settle_ms) < CAR_PID_TURN_SETTLE_MS)
         {
             s_turn_cmd = 0.0f;
-            CarPID_Output(0.0f, 0.0f, 0.0f, dt);   /* 主动刹住 */
+            Motor_ShortBrakeAll();                  /* 短路制动，惯性不会带着多转 */
             return;
         }
 
@@ -632,7 +632,7 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
         s_turn_settle    = 1U;
         s_turn_settle_ms = Tick_Get();
         s_turn_cmd       = 0.0f;
-        CarPID_Output(0.0f, 0.0f, 0.0f, dt);
+        Motor_ShortBrakeAll();
         return;
     }
 
@@ -1026,13 +1026,13 @@ u8 CarPID_TurnAngleExtra(float yaw_deg, s16 speed, float extra_more_deg)
     mag = (yaw_deg > 0.0f) ? yaw_deg : -yaw_deg;
     if (mag > 135.0f)
     {
-        s_turn_trim_deg = (yaw_deg > 0.0f) ? (-CAR_PID_TURN_TRIM_BIG_DEG)
-                                           : ( CAR_PID_TURN_TRIM_BIG_DEG);
+        s_turn_trim_deg = (yaw_deg > 0.0f) ? ( CAR_PID_TURN_TRIM_BIG_DEG)
+                                           : (-CAR_PID_TURN_TRIM_BIG_DEG);
     }
     else if (mag > 10.0f)
     {
-        s_turn_trim_deg = (yaw_deg > 0.0f) ? (-CAR_PID_TURN_TRIM_DEG)
-                                           : ( CAR_PID_TURN_TRIM_DEG);
+        s_turn_trim_deg = (yaw_deg > 0.0f) ? ( CAR_PID_TURN_TRIM_DEG)
+                                           : (-CAR_PID_TURN_TRIM_DEG);
     }
     /* 本次转向额外补偿：正值 = 在转向方向上多转，负值 = 少转 */
     if (extra_more_deg != 0.0f)
