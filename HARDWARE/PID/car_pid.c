@@ -594,6 +594,8 @@ static float CarPID_WheelYawNow(void)
 static float CarPID_TurnYawNow(void)
 {
     float wy;
+    float g;
+    float w;
 
     if (s_turn_wheel_ok == 0U)
     {
@@ -601,6 +603,24 @@ static float CarPID_TurnYawNow(void)
     }
 
     wy = CarPID_WheelYawNow();
+
+    /* 安全保护：轮式和陀螺仪都已经转过 5 度以上、方向却相反，
+       说明轮子方向或位置符号设反了，本次转弯直接退回纯陀螺仪，
+       否则融合会越转越偏。 */
+    g = s_yaw_cont - s_turn_wheel_yaw0;
+    w = s_turn_wheel_deg;
+    /* 方向相反，或轮式读数大得离谱/小得离谱（轮子没回包、标定错），
+       本次转弯退回纯陀螺仪，别被错误反馈带偏。 */
+    if ((CarPID_AbsF(g) > 5.0f) && ((w * g) < 0.0f))
+    {
+        return s_yaw_cont;
+    }
+    if ((CarPID_AbsF(g) > 10.0f) &&
+        ((CarPID_AbsF(w) < (0.4f * CarPID_AbsF(g))) ||
+         (CarPID_AbsF(w) > (2.5f * CarPID_AbsF(g)))))
+    {
+        return s_yaw_cont;
+    }
 
     return s_yaw_cont + CAR_PID_TURN_FUSE_W * (wy - s_yaw_cont);
 }
@@ -1123,8 +1143,8 @@ u8 CarPID_TurnAngleFine(float yaw_deg, s16 speed)
     if (ok != 0U)
     {
         s_turn_tol_use       = 0.6f;
-        s_turn_final_tol_use = 0.4f;
-        s_turn_min_err_use   = 0.4f;
+        s_turn_final_tol_use = 0.25f;
+        s_turn_min_err_use   = 0.25f;
     }
     return ok;
 }

@@ -107,8 +107,8 @@
 #define CAR_PID_TURN_TIMEOUT_MS  15000U   /* 定角超时 */
 
 /*===================== 速度参数（对外单位 mm/s） =====================*/
-#define CAR_PID_SPEED_MAX        900.0f   /* speed 参数上限；巡航 550 纠偏留余量，以后提到 700 也不用再改 */
-#define CAR_PID_MIN_SPEED_MM_S   60.0f    /* 距离外环的最低前进速度，太低会推不动 */
+#define CAR_PID_SPEED_MAX        900.0f   /* speed 参数上限；直行 700、转弯 400，纠偏留余量 */
+#define CAR_PID_MIN_SPEED_MM_S   75.0f    /* 距离外环的最低前进速度，太低会推不动；75 收尾更快 */
 
 /*===================== 横移标定 =====================*/
 /* 麦轮纯横移时轮子行程和实际横向距离不是 1:1：辊子 45°，轮子走 1mm 实际只横移约 0.7mm。
@@ -121,9 +121,9 @@
 /* 起步时目标速度从最低速按这个加速度往上涨，单位 mm/s^2。
    一步给到巡航速度的话，四个轮子克服静摩擦的时间不一样，
    车头会先歪一下，这一段路就整体偏了。
-   1800 约 0.16 秒从 60 加到 350；觉得起步太肉就加到 3000，
-   觉得起步还是窜就减到 1000。 */
-#define CAR_PID_ACCEL_MM_S2      1800.0f
+   2600 约 0.25 秒从 60 加到 700；起步发窜就减到 2000，
+   还是肉就加到 3200。 */
+#define CAR_PID_ACCEL_MM_S2      2600.0f
 
 /* 横向纠偏：把"车头歪过的角度 × 走过的距离"积分成横向偏移量，
    再反过来微调航向目标，让车不只是车头正，而是真的回到那条直线上。
@@ -141,18 +141,18 @@
 #define CAR_PID_SLOW_ZONE_MM     120.0f   /* 离目标这么近时 main.c 就别刷屏了 */
 
 /*===================== 定角参数 =====================*/
-#define CAR_PID_TURN_TOL_DEG     1.2f     /* 角度误差小于它，且角速度够小，就算到位 */
-#define CAR_PID_TURN_RATE_TOL    1.2f    /* 到位判定的角速度阈值，度/秒 */
-#define CAR_PID_TURN_SLOW_DEG    30.0f    /* 离目标这么近时 main.c 就别刷屏了 */
-#define CAR_PID_TURN_SLOW_W     100.0f   /* 目标 30 度内限速 mm/s，太小最后一段太慢 */
+#define CAR_PID_TURN_TOL_DEG     1.2f     /* 进入停稳判定的角度容差，速度不降 */
+#define CAR_PID_TURN_RATE_TOL    1.2f     /* 停稳判定的角速度阈值（度/秒） */
+#define CAR_PID_TURN_SLOW_DEG    30.0f    /* 目标 30 度内按 SLOW_W 限速，main.c 也不刷屏 */
+#define CAR_PID_TURN_SLOW_W     130.0f   /* 目标 30 度内限速 mm/s；最后 8 度仍按 FINE_W 收尾 */
 #define CAR_PID_TURN_DECEL_DEG   70.0f   /* 离目标这么多度就开始按比例收速，提前减速防冲过头 */
 #define CAR_PID_TURN_FINE_DEG    8.0f    /* 最后 8 度用更低速慢慢靠 */
-#define CAR_PID_TURN_FINE_W      70.0f   /* 最后 8 度的差速上限 mm/s（40 太小，静摩擦会停在半路） */
-#define CAR_PID_TURN_ACCEL_MM_S2 1200.0f  /* 转弯差速指令加速斜坡 mm/s^2；0 = 不限制 */
+#define CAR_PID_TURN_FINE_W      70.0f    /* 最后 8 度的差速上限，保持速度 */
+#define CAR_PID_TURN_ACCEL_MM_S2 1600.0f  /* 转弯差速指令加速斜坡 mm/s^2；0 = 不限制 */
 #define CAR_PID_TURN_SETTLE_MS     300U   /* 到位后先主动刹住等这么久，再判断最终误差 */
-#define CAR_PID_TURN_FINAL_TOL_DEG 0.4f   /* 停稳后允许的最终误差 */
-#define CAR_PID_TURN_MIN_ERR_DEG 0.4f     /* 误差大于这个角度就保底给最小速度，防止卡住少转 */
-#define CAR_PID_TURN_MIN_W       40.0f    /* 上面那个最小差速，mm/s */
+#define CAR_PID_TURN_FINAL_TOL_DEG 0.25f  /* 停稳后的最终容差，要求 <=0.3 */
+#define CAR_PID_TURN_MIN_ERR_DEG 0.25f     /* 误差大于这个角度就保底给最小速度，防止卡住少转 */
+#define CAR_PID_TURN_MIN_W       40.0f    /* 接近目标的最小差速 mm/s */
 
 /* 转弯补偿：正值 = 多转，负值 = 少转，单位度。
    每次转 90 度都少转 2 度，就填 -2.0；多转 2 度就填 +2.0。
@@ -227,16 +227,18 @@
 
 /*===================== 转弯融合：轮编码器 + 陀螺仪 =====================*/
 /* 转弯时用四个步进电机的内部编码器算转角，再和 IMU yaw 加权。
-   W = 0.0    ：纯陀螺仪，和以前完全一样（默认，先按这个验证）
-   W = 0.3~0.5：融合，轮编码器给快速、无漂移的短时反馈
-   W = 1.0    ：纯轮编码器（不建议，打滑时没救）
-   标定顺序（装好车以后）：
-     1) 保持 W = 0，原地转 90 度；
-     2) 对比 CarPID_GetTurnWheelDeg() 和 CarPID_GetYawRel()，
-        轮式读数偏大就乘 实际/轮式 改小 CAR_PID_TURN_WHEEL_GAIN；
-     3) 再转 180 度复核，两者一致后才把 W 改到 0.3~0.5 试。
-   换轮子、改轮距后 GAIN 要重新标。 */
-#define CAR_PID_TURN_FUSE_W         0.0f    /* 0 = 关（纯陀螺仪），标定后取 0.3~0.5 */
+   W = 0.0 ：纯陀螺仪
+   W = 0.5 ：默认融合，两边各一半；步进闭环稳，轮式给快速反馈
+   W = 1.0 ：纯轮编码器（不建议）
+   首次装车先原地转 90 度，对比 CarPID_GetTurnWheelDeg() 和
+   CarPID_GetYawRel()：
+     - 两者同号且大小接近（差 5% 以内）最好；
+     - 轮式明显偏大/偏小，调 CAR_PID_TURN_WHEEL_GAIN = 实际/轮式；
+     - 符号相反先查四轮方向（s_dir_fwd / s_pos_sign），
+       驱动里已有保护：方向相反会自动退回纯陀螺仪。
+   换轮子、改轮距后要重新标。 */
+#define CAR_PID_TURN_FUSE_W         0.5f    /* 0 = 纯陀螺仪，0.5 = 默认融合 */
+
 /* 原地转的有效半径 = (前后轮距 + 左右轮距) / 2。
    两个距离不一样没关系，分别量"轮子中心到轮子中心"填下面两行，
    有效半径会自动算。下面的 200/170 只是估值，量完改成实际值。 */
@@ -254,8 +256,8 @@
 #define NAV_START_CY            3U
 #define NAV_START_HEADING       180U
 
-#define NAV_LINE_SPEED          550     /* 直行速度 mm/s */
-#define NAV_TURN_SPEED          350     /* 原地转弯速度 mm/s */
+#define NAV_LINE_SPEED          700     /* 直行速度 mm/s（原 550，四轮闭环步进可以跑快） */
+#define NAV_TURN_SPEED          400     /* 原地转弯速度 mm/s（原 350；最后 8 度仍按 70 收尾） */
 
 /* 直线距离整体放大百分比：真车会打滑、实际走不到编码器算的距离，
    105 = 每段直线多走 5%。回启停区最后一段不加，免得顶墙。 */
@@ -263,21 +265,21 @@
 
 /* 起步先斜走一段（车头方向不变），然后照常走 A* 路线。
    NAV_START_DIAG_SIDE：0 = 车头左前方，1 = 车头右前方。 */
-#define NAV_DIAG_SPEED          350     /* 斜走速度 mm/s */
+#define NAV_DIAG_SPEED          450     /* 斜走速度 mm/s */
 #define NAV_START_DIAG_MM       250     /* 斜走距离 mm（落点格 40，二维码前不再向右挪） */
 #define NAV_START_DIAG_SIDE     0U      /* 0 = 车头左前（图左下） */
 #define NAV_TURN_TOL            2.0f    /* 差这么小就不再转 */
 /* 转完再校验：控制器按“量到的 yaw”停，但刹车后车身可能还会滑一点，
    而且每次滑多少不一样。停稳后重新量一次，超过阈值就补一个小修正，
    避免带着偏差去走下一段（180 度转完接着走长直线时最明显）。
-   停稳不用死等固定时间：每 120ms 采一次 yaw，变化小于 0.2° 就算停了，
+   停稳不用死等固定时间：每 100ms 采一次 yaw，变化小于 0.2° 就算停了，
    多数情况 120~240ms 就能往下走；还在滑就继续等，最多等 900ms。 */
-#define NAV_TURN_VERIFY_GAP_MS      120U   /* 每次采样间隔 */
-#define NAV_TURN_VERIFY_STILL_DEG   0.2f   /* 一个间隔里 yaw 变化小于它算停稳 */
+#define NAV_TURN_VERIFY_GAP_MS      100U   /* 每次采样间隔 */
+#define NAV_TURN_VERIFY_STILL_DEG   0.2f   /* 一次采样的 yaw 变化小于它算停稳 */
 #define NAV_TURN_VERIFY_MAX_MS      900U   /* 等停稳最多等这么久 */
-#define NAV_TURN_VERIFY_TOL_DEG     0.5f   /* 超过这个角度才补 */
-#define NAV_TURN_VERIFY_MAX         4U     /* 最多补几次，防止来回蹭 */
-#define NAV_TURN_VERIFY_SPEED       130    /* 补修正的转速 mm/s */
+#define NAV_TURN_VERIFY_TOL_DEG     0.3f    /* 超过这个角度才补 */
+#define NAV_TURN_VERIFY_MAX         6U     /* 最多补几次，防止来回蹭 */
+#define NAV_TURN_VERIFY_SPEED       130    /* 补正转弯速度上限 */
 /* 绝对航向一致性门限：绝对目标和按模型该转的角度差超过它，
    就认为基准不可信，先把基准重新锚定到当前车头，不硬纠。 */
 #define NAV_YAW_ANCHOR_TOL      15.0f
@@ -290,7 +292,7 @@
 /* 现在和其他转弯同速。之前放慢到 180，转弯时间变长，顺时针系统偏差
    累积更多，通用的 NAV_CW_TURN_TRIM_DEG 是按正常转速标定的，
    转速一慢就对不上，所以又变回多转。 */
-#define NAV_TURN_SPEED_RAW_LEAVE 350
+#define NAV_TURN_SPEED_RAW_LEAVE 400
 
 /* 启停区 2 出发后的第一脚转弯：方向和原料区那一脚一样（顺时针 90 度），
    这台车顺时针转弯会系统性多转，按原料区标定出来的 4.5 度补回来。
@@ -309,8 +311,8 @@
 
 /* 每个点位默认停多久（ms）。原料区抓取 / 粗加工区对位会等动作完成，
    完成后 Nav_ActionDone() 跳过剩余等待；其余点位只按这个时间停车。 */
-#define NAV_ACTION_PAUSE_MS     4000U
-#define NAV_HOME_PAUSE_MS       2000U
+#define NAV_ACTION_PAUSE_MS     2500U
+#define NAV_HOME_PAUSE_MS       800U
 #define NAV_QR_WAIT_MS          4000U   /* 二维码位没扫到时最多等这么久，扫到立刻走 */
 
 /*==================== 麦轮混控（原 mecanum.h） ====================*/
@@ -321,7 +323,7 @@
 /*===================== 混控归一化上限 =====================*/
 /* vx/vy/w 是四轮合成前的目标值，超过上限按比例缩到 MIX_MAX（单位 mm/s）。
    原来 600 是给旧直流电机留的余量；现在四轮都是闭环步进，
-   550 巡航时航向纠偏单轮能到 670，上限放到 900 才不会被削速。 */
+   700 巡航时航向纠偏单轮能到 820，上限 900 仍有裕量。 */
 #define MECANUM_MIX_MAX     900
 
 /*==================== 抓取对位 / 放置对位（原 app_task.c） ====================*/
