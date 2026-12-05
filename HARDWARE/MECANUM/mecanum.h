@@ -45,15 +45,7 @@
        1 = 反过来（另一条对角线配对）                                */
 #define MECANUM_FLIP        0
 
-/*===================== 转向的倍率（百分比） =====================*/
-/* 原地转觉得太快、甩得厉害就调小，觉得转不动就调大。100 = 1.0 倍 */
-#define MECANUM_TURN_GAIN   100
-
-/*===================== 混控归一化上限 =====================*/
-/* vx/vy/w 合起来超过这个值就整体等比缩小。CarPID 的速度目标是 mm/s，
-   直行 550 时四个轮子目标都是 550，所以这里比 Motor_SetSpeed 的 500 留出一档；
-   电机输出仍然由 Motor_SetSpeed 限在 ±MOTOR_SPEED_MAX（500 = 满速）。 */
-#define MECANUM_MIX_MAX     600
+/* 麦轮混控参数（MECANUM_MIX_MAX / MECANUM_TURN_GAIN）在 USER/app_config.h。 */
 
 /*===================== 对外函数 =====================*/
 void Mecanum_Move(s16 vx, s16 vy, s16 w);   /* 底盘往哪走：前 / 右 / 右转 */

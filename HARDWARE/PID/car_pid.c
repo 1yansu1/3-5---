@@ -3,6 +3,8 @@
 #include "pwm.h"
 #include "mecanum.h"
 #include "wheel_encoder.h"
+#include "wheel_x42s.h"     /* 底盘四个 X42S 步进 */
+#include "app_config.h"
 #include "mecanum_move.h"    /* Motion_Abort()：两套运动控制不能同时跑 */
 #include "imu.h"             /* IMU_GetYaw() / IMU_IsReady() */
 #include "tick.h"
@@ -47,10 +49,6 @@
    CarPID_DriveDiagonal(..., right=1) = 右前方斜走，right=0 = 左前方斜走。 */
 #define CAR_PID_DIAG_VY_SIGN (+1.0f)
 
-/* 每个轮子的前馈微调系数（调参入口在 car_pid.h 的 CAR_PID_WHEEL_FF_TRIM）。
-   电机个体差异靠这里补最快：前馈在起步第一拍就生效，
-   不用等轮速环的积分慢慢攒起来。 */
-static const float s_ff_trim[MOTOR_COUNT] = CAR_PID_WHEEL_FF_TRIM;
 
 /*===================== 内部状态 =====================*/
 static CarPIDState_t s_state = CARPID_IDLE;
@@ -91,6 +89,12 @@ static float s_yaw_rate        = 0.0f;      /* 滤波后的角速度，度/秒 */
 static u8    s_turn_settle    = 0U;   /* 0=正常，1=刹住等稳定，2=修正残留 */
 static u32   s_turn_settle_ms = 0U;   /* 开始刹住的时刻 */
 static float s_turn_cmd      = 0.0f;  /* 上一次输出的转弯差速，做加速斜坡用 */
+
+/* 转弯融合：轮编码器算出来的转角 */
+static float s_turn_wheel_base_mm = 0.0f;   /* 转弯开始时的轮子里程基准 */
+static float s_turn_wheel_yaw0    = 0.0f;   /* 转弯开始时的陀螺仪 yaw */
+static float s_turn_wheel_deg     = 0.0f;   /* 本次转弯轮式转角（度） */
+static u8    s_turn_wheel_ok      = 0U;     /* 1 = 本次转弯基准有效 */
 
 /* 编码器基准 / 轮速 */
 static s32   s_base_count[MOTOR_COUNT];     /* 动作开始时四个轮子的计数 */
@@ -207,13 +211,13 @@ static void CarPID_ReadWheels(float dt)
 
     for (i = 0U; i < (u8)MOTOR_COUNT; i++)
     {
-        cnt  = WheelEncoder_GetCount((MotorId_t)i);
+        cnt  = WheelX_GetCount(i);
         dcnt = cnt - s_prev_count[i];
         s_prev_count[i] = cnt;
 
         /* 计数差 -> 圈 -> mm -> mm/s */
-        raw = ((float)dcnt / ENCODER_COUNTS_PER_REV)
-            * WHEEL_CIRCUM_MM / dt;
+        /* 转速由位置回包算，和主循环 10ms 节拍无关 */
+        raw = WheelX_GetSpeedMMS(i);
 
         if (s_speed_init[i] == 0U)
         {
@@ -232,7 +236,7 @@ static void CarPID_ReadWheels(float dt)
         {
             if (dcnt < 0) { dcnt = -dcnt; }
         }
-        sum += ((float)dcnt / ENCODER_COUNTS_PER_REV) * WHEEL_CIRCUM_MM;
+        sum += ((float)dcnt / WHEEL_X_UNITS_PER_REV) * WHEEL_CIRCUM_MM;
     }
 
     s_traveled_mm = (sum / (float)MOTOR_COUNT) * (float)s_dir;
@@ -275,9 +279,6 @@ static void CarPID_Output(float vx_mms, float vy_mms, float w_ccw_mms, float dt)
     s16   vx;
     s16   vy;
     s16   w_cw;
-    float ff;
-    float out;
-    u8    i;
 
     /* Mecanum_Mix 按 ±MECANUM_MIX_MAX（600）混控，Motor_SetSpeed 仍按 ±500 限输出 */
     if (vx_mms > (float)CAR_PID_SPEED_MAX)   { vx_mms = (float)CAR_PID_SPEED_MAX; }
@@ -293,21 +294,9 @@ static void CarPID_Output(float vx_mms, float vy_mms, float w_ccw_mms, float dt)
 
     Mecanum_Mix(vx, vy, w_cw, mix);
 
-    for (i = 0U; i < (u8)MOTOR_COUNT; i++)
-    {
-        /* 前馈：目标速度直接换算成一个大致的 PWM，PID 只负责补差。
-           前馈给对了，起步不会等积分慢慢攒，也不容易在低速时抖。
-           每个轮子再乘一个微调系数，补电机之间的个体差异 */
-        ff = CAR_PID_WHEEL_FF * s_ff_trim[i] * (float)mix[i];
-
-        out = ff + PID_Update(&s_wheel_pid[i], (float)mix[i],
-                              s_speed_filt[i], dt);
-
-        if (out > (float)MOTOR_SPEED_MAX)  { out = (float)MOTOR_SPEED_MAX; }
-        if (out < -(float)MOTOR_SPEED_MAX) { out = -(float)MOTOR_SPEED_MAX; }
-
-        Motor_SetSpeed((MotorId_t)i, (s16)out);
-    }
+    /* 闭环步进电机自带速度环，这里直接把四个轮子的目标速度发下去；
+       原来那层轮速 PI 不再需要。参数仍留在 car_pid.h 备查。 */
+    WheelX_SetSpeedAll(mix);
 }
 
 /*===================== 收工 =====================*/
@@ -341,7 +330,7 @@ static u8 CarPID_StartCommon(u8 mode)
 
     for (i = 0U; i < (u8)MOTOR_COUNT; i++)
     {
-        c = WheelEncoder_GetCount((MotorId_t)i);
+        c = WheelX_GetCount(i);
         s_base_count[i] = c;
         s_prev_count[i] = c;
 
@@ -363,6 +352,7 @@ static u8 CarPID_StartCommon(u8 mode)
     s_remain_yaw  = 0.0f;
     s_yaw_rate    = 0.0f;
     s_turn_settle = 0U;
+    s_turn_wheel_ok = 0U;
     s_turn_cmd    = 0.0f;
     s_turn_tol_use       = CAR_PID_TURN_TOL_DEG;
     s_turn_final_tol_use = CAR_PID_TURN_FINAL_TOL_DEG;
@@ -562,6 +552,60 @@ static void CarPID_ControlDistance(float dt)
     CarPID_Output(vx, vy, w_ccw, dt);
 }
 
+/*===================== 转弯融合：轮编码器 + 陀螺仪 =====================*/
+/* 四个轮子 (右 - 左) / 2，逆时针为正，单位 mm。
+   原地转时左右轮一正一反，正好等于单侧轮子滚过的弧长。 */
+static float CarPID_WheelTurnMM(void)
+{
+    float l;
+    float r;
+
+    l = 0.5f * (WheelX_GetDistanceMM(0) + WheelX_GetDistanceMM(1));
+    r = 0.5f * (WheelX_GetDistanceMM(2) + WheelX_GetDistanceMM(3));
+
+    return 0.5f * (r - l);
+}
+
+/* 转弯开始时记基准：轮子里程和当时的 yaw */
+static void CarPID_TurnWheelStart(void)
+{
+    s_turn_wheel_base_mm = CarPID_WheelTurnMM();
+    s_turn_wheel_yaw0    = s_yaw_start;
+    s_turn_wheel_deg     = 0.0f;
+    s_turn_wheel_ok      = 1U;
+}
+
+/* 轮式转角 = 轮子弧长 / 有效半径。
+   有效半径先按 (前后轮距 + 左右轮距)/2 估，实车用 GAIN 标定。 */
+static float CarPID_WheelYawNow(void)
+{
+    float arc;
+
+    arc = CarPID_WheelTurnMM() - s_turn_wheel_base_mm;
+
+    s_turn_wheel_deg = arc * (57.29578f / CAR_PID_TURN_WHEEL_EFF_MM)
+                           * CAR_PID_TURN_WHEEL_GAIN;
+
+    return s_turn_wheel_yaw0 + s_turn_wheel_deg;
+}
+
+/* 转弯控制用的 yaw：陀螺仪 + 轮式转角按 W 加权。
+   W = 0 时返回纯陀螺仪（和原来完全一样），但轮式转角仍会更新，方便标定。 */
+static float CarPID_TurnYawNow(void)
+{
+    float wy;
+
+    if (s_turn_wheel_ok == 0U)
+    {
+        return s_yaw_cont;
+    }
+
+    wy = CarPID_WheelYawNow();
+
+    return s_yaw_cont + CAR_PID_TURN_FUSE_W * (wy - s_yaw_cont);
+}
+
+
 /*===================== 定角控制 =====================*/
 /**
   * dt      给 PID 用的控制周期（限幅后）
@@ -574,6 +618,7 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
     float w_ccw;
     float raw_rate;
     float w_limit;
+    float yaw_now;
 
     /* 转到一半 IMU 没了：原地转没有别的反馈，只能刹车报错 */
     if (s_yaw_ok == 0U)
@@ -582,8 +627,11 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
         return;
     }
 
+    /* 融合 yaw（W = 0 时就是纯陀螺仪，行为不变） */
+    yaw_now = CarPID_TurnYawNow();
+
     /* 连续 yaw 做差，不折返，所以转 270 度就是 270 度，不会走成 -90 */
-    err = s_turn_target_abs - s_yaw_cont;
+    err = s_turn_target_abs - yaw_now;
     s_remain_yaw = err;
 
     /* OLED 显示用：相对"指令角度"的真实残差（把补偿加回去）。
@@ -597,8 +645,8 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
         s_turn_pid.integral = 0.0f;
     }
 
-    raw_rate = (s_yaw_cont - s_prev_yaw) / dt_rate;
-    s_prev_yaw = s_yaw_cont;
+    raw_rate = (yaw_now - s_prev_yaw) / dt_rate;
+    s_prev_yaw = yaw_now;
     s_yaw_rate += CAR_PID_SPEED_LPF * (raw_rate - s_yaw_rate);
 
     /* ---- 到位判定：先主动刹住，等惯性走完再看最终误差 ----
@@ -610,7 +658,7 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
         if (Tick_Elapsed(s_turn_settle_ms) < CAR_PID_TURN_SETTLE_MS)
         {
             s_turn_cmd = 0.0f;
-            Motor_ShortBrakeAll();                  /* 短路制动，惯性不会带着多转 */
+            WheelX_StopAll();                       /* 步进零速，闭环锁住 */
             return;
         }
 
@@ -632,7 +680,7 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
         s_turn_settle    = 1U;
         s_turn_settle_ms = Tick_Get();
         s_turn_cmd       = 0.0f;
-        Motor_ShortBrakeAll();
+        WheelX_StopAll();
         return;
     }
 
@@ -675,7 +723,7 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
 
     /* PID 内部按 ±w_limit 限幅，积分饱和判断也跟着这个范围走 */
     PID_SetOutputLimit(&s_turn_pid, -w_limit, w_limit);
-    w_ccw = PID_Update(&s_turn_pid, s_turn_target_abs, s_yaw_cont, dt);
+    w_ccw = PID_Update(&s_turn_pid, s_turn_target_abs, yaw_now, dt);
 
     /* 离目标还远但 PID 输出太小，轮子可能被静摩擦卡住。
        补一个最小差速，等误差进入 TURN_MIN_ERR_DEG 以内就不再补了 */
@@ -1018,6 +1066,9 @@ u8 CarPID_TurnAngleExtra(float yaw_deg, s16 speed, float extra_more_deg)
         return 0U;
     }
 
+    /* 记下轮子里程和起始 yaw，转弯过程用轮编码器 + 陀螺仪融合 */
+    CarPID_TurnWheelStart();
+
     /* 相对角度换成一个绝对目标。s_yaw_cont 是连续值，
        所以 +270 就是真的 270，不会因为折到 ±180 变成 -90 */
     /* 转弯补偿：真车每次都多转一点时，把目标往里收一点 */
@@ -1142,6 +1193,14 @@ float CarPID_GetYawError(void)
 float CarPID_GetTurnError(void)
 {
     return s_turn_err_final;
+}
+
+/* 本次转弯轮编码器算出的转角（度，逆时针为正）。
+   标定：保持 CAR_PID_TURN_FUSE_W = 0 转 90 度，和 CarPID_GetYawRel() 对比，
+   差多少就调 CAR_PID_TURN_WHEEL_GAIN（实际/轮式）。 */
+float CarPID_GetTurnWheelDeg(void)
+{
+    return s_turn_wheel_deg;
 }
 
 u8 CarPID_YawReady(void)

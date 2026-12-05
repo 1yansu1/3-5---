@@ -4,14 +4,9 @@
 #include "imu.h"
 #include "oled_i2c.h"
 #include "tick.h"
+#include "app_config.h"
 
-/*============================ 可调参数 ============================*/
-/* 启停区 1：车中心放在 (2225, 175) mm，车头朝图左（场地角 180°）。
-   如果实际摆放方向不一样，改 NAV_START_HEADING：
-     0 = 图右，90 = 图下，180 = 图左，270 = 图上 */
-#define NAV_START_CX            44U
-#define NAV_START_CY            3U
-#define NAV_START_HEADING       180U
+/* 所有 NAV_ 可调参数（速度、补偿、停靠时间、起步点）都在 USER/app_config.h。 */
 
 /* 两个启停区的起步参数。cx/cy 是 A* 格子（车中心 mm = 格×50+25）：
      启停区 1：场地右上角 (2225, 175)，车头图左，向车头左前方斜走；
@@ -32,64 +27,6 @@ static const NavStartZone_t s_start_zones[] =
     { 44U,          44U,          (s16)NAV_START_HEADING, 250, 1U }   /* 启停区 2 */
 };
 
-#define NAV_LINE_SPEED          550     /* 直行速度 mm/s */
-#define NAV_TURN_SPEED          280     /* 原地转弯速度 mm/s */
-
-/* 直线距离整体放大百分比：真车会打滑、实际走不到编码器算的距离，
-   105 = 每段直线多走 5%。回启停区最后一段不加，免得顶墙。 */
-#define NAV_DIST_GAIN_PCT       100    /* 100 = 不放大；只靠每站的额外距离微调 */
-
-/* 起步先斜走一段（车头方向不变），然后照常走 A* 路线。
-   NAV_START_DIAG_SIDE：0 = 车头左前方，1 = 车头右前方。 */
-#define NAV_DIAG_SPEED          350     /* 斜走速度 mm/s */
-#define NAV_START_DIAG_MM       250     /* 斜走距离 mm（落点格 40，二维码前不再向右挪） */
-#define NAV_START_DIAG_SIDE     0U      /* 0 = 车头左前（图左下） */
-#define NAV_TURN_TOL            2.0f    /* 差这么小就不再转 */
-/* 转完再校验：控制器按“量到的 yaw”停，但刹车后车身可能还会滑一点，
-   而且每次滑多少不一样。停稳后重新量一次，超过阈值就补一个小修正，
-   避免带着偏差去走下一段（180 度转完接着走长直线时最明显）。
-   停稳不用死等固定时间：每 120ms 采一次 yaw，变化小于 0.2° 就算停了，
-   多数情况 120~240ms 就能往下走；还在滑就继续等，最多等 900ms。 */
-#define NAV_TURN_VERIFY_GAP_MS      120U   /* 每次采样间隔 */
-#define NAV_TURN_VERIFY_STILL_DEG   0.2f   /* 一个间隔里 yaw 变化小于它算停稳 */
-#define NAV_TURN_VERIFY_MAX_MS      900U   /* 等停稳最多等这么久 */
-#define NAV_TURN_VERIFY_TOL_DEG     0.8f   /* 超过这个角度才补 */
-#define NAV_TURN_VERIFY_MAX         2U     /* 最多补几次，防止来回蹭 */
-#define NAV_TURN_VERIFY_SPEED       150    /* 补修正的转速 mm/s */
-/* 绝对航向一致性门限：绝对目标和按模型该转的角度差超过它，
-   就认为基准不可信，先把基准重新锚定到当前车头，不硬纠。 */
-#define NAV_YAW_ANCHOR_TOL      15.0f
-
-/* 原料区抓完、第一次转向（通常是 90 度）单独补偿：
-   负值 = 少转，正值 = 多转；只影响离开原料区这一次，其他转弯不变。 */
-#define NAV_RAW_LEAVE_TRIM_DEG  (0.0f)   /* 已并入 NAV_CW_TURN_TRIM_DEG，这里保持 0 */
-/* 原料区抓完那一脚转弯单独放慢：车上带着料、机械臂还伸着，重心靠前，
-   转快了收不住容易冲过头。这里只改转速，不改角度。 */
-/* 现在和其他转弯同速。之前放慢到 180，转弯时间变长，顺时针系统偏差
-   累积更多，通用的 NAV_CW_TURN_TRIM_DEG 是按正常转速标定的，
-   转速一慢就对不上，所以又变回多转。 */
-#define NAV_TURN_SPEED_RAW_LEAVE 280
-
-/* 启停区 2 出发后的第一脚转弯：方向和原料区那一脚一样（顺时针 90 度），
-   这台车顺时针转弯会系统性多转，按原料区标定出来的 4.5 度补回来。
-   负值 = 少转。只影响启停区 2 出发后的第一脚，其他转弯不变。 */
-/* 顺时针转弯（场地角增大、yaw 减小）统一补偿：
-   实测这台车顺时针转 90 度会多转约 4.5 度，逆时针正常。
-   按角度比例补（90 度补 4.5，45 度补 2.25），只影响导航转弯。 */
-#define NAV_CW_TURN_TRIM_DEG      (-4.75f)   /* 负值 = 少转；90 度按这个值补 */
-
-/* 下面这两个原来的单点补偿保留为 0，由上面的通用补偿统一处理 */
-#define NAV_ZONE2_FIRST_TRIM_DEG  (0.0f)
-
-/* 启停区 2 出发、转弯后往二维码板那段直行：A* 算出来是 750mm，
-   实测车停得离板还差一截，这里单独补。按现场量到的差值调这个数。 */
-#define NAV_ZONE2_QR_EXTRA_MM      100
-
-/* 每个点位默认停多久（ms）。原料区抓取 / 粗加工区对位会等动作完成，
-   完成后 Nav_ActionDone() 跳过剩余等待；其余点位只按这个时间停车。 */
-#define NAV_ACTION_PAUSE_MS     4000U
-#define NAV_HOME_PAUSE_MS       2000U
-#define NAV_QR_WAIT_MS          4000U   /* 二维码位没扫到时最多等这么久，扫到立刻走 */
 
 /*============================ 路线 ============================*/
 typedef enum
@@ -126,7 +63,7 @@ static NavStop_t s_route[] =
     { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,  80,   0,   0,   0},  /* 粗加工区，车头朝图左（左侧对着粗加工区）：放 3 个 */
     { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                    0,   0,   0,   0},  /* 原地取 3 个（同朝向） */
     {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, 100,   0,  50,  80},  /* 暂存区，车头朝图左：放 3 个 */
-    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, -70, 110, -20, -20},  /* 第二批原料区：暂存区过来，第一段少 20mm、第二段少 50mm */
+    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, -70,  80, -20, -100},  /* 第二批原料区：暂存区过来，第一段少走 100mm、第二段少走 30mm */
     { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,  80,   0,   0,   0},
     { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                    0,   0,   0,   0},
     {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, 100,   0,  50,  80},  /* 第二批码垛 */

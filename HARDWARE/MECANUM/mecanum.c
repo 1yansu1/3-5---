@@ -1,5 +1,7 @@
 #include "mecanum.h"
 #include "pwm.h"
+#include "wheel_x42s.h"    /* 底盘四个 X42S 闭环步进 */
+#include "app_config.h"
 
 /* 取绝对值 */
 static s32 Mecanum_Abs(s32 v)
@@ -86,5 +88,6 @@ void Mecanum_Move(s16 vx, s16 vy, s16 w)
 /* 四个轮子一起刹车 */
 void Mecanum_Stop(void)
 {
-    Motor_BrakeAll();
+    /* 四个轮子换成闭环步进以后，停车 = 四个电机速度给 0（闭环锁住） */
+    WheelX_StopAll();
 }

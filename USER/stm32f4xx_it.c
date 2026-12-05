@@ -36,6 +36,7 @@
 #include "usart3.h"            /* 串口3 接收（PD8/PD9）：文件末尾的 USART3_IRQHandler 转发它的中断 */
 #include "uart5.h"            /* UART5 接收（PC12/PD2）：文件末尾的 UART5_IRQHandler 转发它的中断 */
 #include "x42s.h"            /* X42S 反馈串口：USART2 PD5/PD6、UART4 PC10/PC11 */
+#include "wheel_x42s.h"      /* 底盘四个 X42S 步进：USART6 PC6=TX / PC7=RX */
 #include "tick.h"               /* 1ms 系统心跳（TIM7） */
 
 
@@ -256,6 +257,11 @@ void UART4_IRQHandler(void)
 void UART5_IRQHandler(void)
 {
     UART5_RxIRQHandler();
+}
+
+void USART6_IRQHandler(void)
+{
+    WheelX_IRQHandler();
 }
 
 /**

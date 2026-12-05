@@ -448,7 +448,7 @@ RING_BLOB_BLUR = 3        # 黑团块检测前中值滤波核大小（0 = 不滤
 RING_BLOB_ENABLE = True      # False = 关掉黑色团块兜底，只用 YOLO 找圆（怀疑摄像头带不动时对比用）
 RING_SLOT_GATE_PX = 160
 RING_SLOT_MIN_GAP_PX = 150   # 相邻两个槽的圆心 x 至少要差这么多，否则是同一个圆被认成两种    # 已知槽位匹配门限：圆移动超过它就不按历史位置硬套
-RING_LR_MIN_PX    = 500.0  # 1、3 号圆中心距至少 500 像素；小于它按误识别丢掉左右
+RING_LR_MIN_PX    = 450.0  # 1、3 号圆中心距至少 450 像素；小于它按误识别丢掉左右
 
 # 对位目标：与 STM32 的 PLACE_TARGET_X/Y 保持一致（中间圆环应压到画面这个点）
 RING_ALIGN_TX = 325
@@ -573,6 +573,7 @@ current_digit = TARGET_DIGITS[0] if TARGET_DIGITS else ""
 #   这样车还没对好位时，先看到哪个就按哪个对位，不会被 TARGETS 的顺序挡住。
 #   STM32 对好位后发 "GO" -> align_mode = False，恢复按 TARGETS 的识别顺序工作。
 align_mode = False
+store_mid_mode = False   # True = 第二轮暂存区：只认 2 号物料对位，不纠方向
 
 # 找圆模式（STM32 控制）：
 #   到粗加工区停车后发 "RING"   -> ring_mode = True，开始找三个圆并发 C 坐标
@@ -697,7 +698,7 @@ def handle_stm32_msg(line):
     "GO"  -> 退出对位模式，恢复按 TARGETS 顺序识别；
     001_OK / 002_OK -> 上一段动作完成，切换到 TARGETS 里的下一个数字，
                        并回一行 T<数字> 告诉 STM32 已经切好。"""
-    global target_idx, current_digit, last_rx_str, align_mode, ring_mode, TARGETS, TARGET_DIGITS
+    global target_idx, current_digit, last_rx_str, align_mode, ring_mode, TARGETS, TARGET_DIGITS, store_mid_mode
 
     last_rx_str = line
 
@@ -708,9 +709,11 @@ def handle_stm32_msg(line):
             ring_reset()
             print("STM32: RING -> 开始找三个圆")
         ring_mode = True
+        store_mid_mode = False
         return
     if line == "RING_OFF":
         ring_mode = False
+        store_mid_mode = False
         ring_reset()
         print("STM32: RING_OFF -> 停止找圆")
         return
@@ -728,10 +731,20 @@ def handle_stm32_msg(line):
 
     if line == "ALL":
         align_mode = True
+        store_mid_mode = False
         print("STM32: ALL -> 对位模式（识别全部物料）")
+        return
+    if line == "MID2":
+        # 第二轮暂存区：第一轮放好的物料挡住了三个圆，
+        # 只认中间那个 2 号物料来对位，方向不纠
+        align_mode = True
+        store_mid_mode = True
+        ring_mode = False
+        print("STM32: MID2 -> 暂存区第二轮，只找 2 号物料对位")
         return
     if line == "GO":
         align_mode = False
+        store_mid_mode = False
         # 告诉 STM32：已经切回按顺序识别了，当前目标是哪个数字。
         # STM32 收到 T 后才会开始抓，避免还没切过来就动手、抓的顺序不对。
         # TARGETS 为空（调试：全颜色都认）时也回 T0，否则 STM32 会一直等 T
@@ -998,7 +1011,15 @@ while not app.need_exit():
         # 对完位（收到 GO 之后）：恢复只认【本轮目标数字】的物料，顺序不变。
         is_high = obj.score >= DETECT_CONF_HIGH
 
-        if align_mode:
+        if store_mid_mode:
+            # 第二轮暂存区：只认 2 号物料（第一轮放在中间圆环里），取离画面中心最近的
+            is_current = label.startswith('2_')
+            key = (cx - img_w // 2) ** 2 + (cy - img_h // 2) ** 2
+            if is_high:
+                better = is_current and ((best_hi_key is None) or (key < best_hi_key))
+            else:
+                better = is_current and ((best_lo_key is None) or (key < best_lo_key))
+        elif align_mode:
             # 对位要的是停料点那个物料：转盘上离车最近的在画面最下边，
             # 另外两个（转盘 120° 的另两个角度）在画面上方，所以越靠下越优先。
             # 当前颜色只作为同一高度时的兜底，避免车一动选到别的颜色来回跳。

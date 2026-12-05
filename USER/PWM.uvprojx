@@ -390,6 +390,11 @@
               <FilePath>.\main.c</FilePath>
             </File>
             <File>
+              <FileName>app_task.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\app_task.c</FilePath>
+            </File>
+            <File>
               <FileName>stm32f4xx_it.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\stm32f4xx_it.c</FilePath>
@@ -543,6 +548,11 @@
               <FileName>x42s.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\HARDWARE\STEPPER\x42s.c</FilePath>
+            </File>
+            <File>
+              <FileName>wheel_x42s.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\HARDWARE\STEPPER\wheel_x42s.c</FilePath>
             </File>
             <File>
               <FileName>stepper_demo.c</FileName>
