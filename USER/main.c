@@ -61,6 +61,10 @@ int main(void)
     WheelX_Init();
     Motion_Init();              /* CarPID 启动时会调用 Motion_Abort()，先初始化 */
 
+#if WHEEL_DIR_TEST_ENABLE
+    WheelX_DirectionTest();     /* 四轮一直正转：看方向；不返回 */
+#endif
+
     /* X42S 两轴步进：TIM1 双通道脉冲 + DIR */
     Stepper_Init();
 
@@ -70,6 +74,11 @@ int main(void)
     Servo_SetAngle(SERVO_1, seq.servo1_init_deg);
     Servo_SetAngle(SERVO_2, seq.servo2_init_deg);
     Servo_SetAngle(SERVO_3, seq.servo3_init_deg);
+#if WHEEL_UART_LOOP_TEST
+    WheelX_LoopTest();          /* 串口回环：PC6-PC7 短接，不返回 */
+#elif WHEEL_BENCH_TEST_ENABLE
+    WheelX_BenchTest();         /* 台架自检：不返回；测完把这个开关改回 0 */
+#endif
 
     /* 串口屏：USART1 PA9=TX -> 屏的 RX，PA10=RX <- 屏的 TX（专用） */
     USART1_Init(SCREEN_UART_BAUD);

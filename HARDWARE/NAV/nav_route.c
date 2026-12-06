@@ -151,6 +151,11 @@ static void Nav_ActionBegin(u8 action)
 {
     s_action_wait = 0U;
     s_action_skip = 0U;
+#if (NAV_SKIP_ACTIONS != 0)
+    (void)action;
+    s_action_skip = 1U;      /* 跳过动作和停站时间，直接下一站 */
+    return;
+#else
 
     /* 原料区：等 main.c 里的自动抓取流程做完再继续走 */
     if (action == NAV_ACT_PICK_RAW)
@@ -169,6 +174,7 @@ static void Nav_ActionBegin(u8 action)
     {
         s_action_wait = 1U;
     }
+#endif
 }
 
 /* 1 = 正在等外部动作（main 每圈来问） */
@@ -419,7 +425,9 @@ static void Nav_StartTurn(s16 target, u8 after)
        转完把当前车头重新锚定成绝对角度，直行不会把它纠回去。 */
     if ((delta < -10.0f) && (delta > -135.0f))
     {
+#if (CAR_PID_TURN_USE_ENCODER == 0)
         extra += NAV_CW_TURN_TRIM_DEG * ((-delta) / 90.0f);
+#endif
         s_turn_reanchor = 1U;
     }
 

@@ -6,6 +6,17 @@
    分区：串口/屏幕、步进演示、抓取/放置测试、搬运参数、底盘 PID/转弯、
          导航、麦轮混控、抓取/放置对位。 */
 
+/* 1 = 底盘台架自检：跳过 IMU/导航，上电四轮自动正转 1 秒、反转 1 秒，
+   K1 再正转、PE1 再反转。只用来确认步进通信、接线和方向；测完改回 0。 */
+/* 1 = 上电四轮一直正转，逐个看轮子方向；轮子必须架空，测完改回 0 */
+#define WHEEL_DIR_TEST_ENABLE 0
+
+#define WHEEL_BENCH_TEST_ENABLE 0
+
+/* 1 = 串口回环自检：拔掉电机 R/T、PC6-PC7 短接后烧进去。
+   D2 常亮 = STM32 串口收发正常；慢闪 = 板子这一侧有问题。测完改回 0。 */
+#define WHEEL_UART_LOOP_TEST 0
+
 /*============================ 串口参数 ============================*/
 /* 串口屏：先试 115200；如果屏是出厂 9600，把 SCREEN_UART_BAUD 改回 9600U */
 #define SCREEN_UART_BAUD    115200U   /* 先按 115200 试；如果屏是出厂 9600，改回 9600U */
@@ -98,6 +109,11 @@
 /* 1 = A* 导航演示（启停区 1 出发，K1 启动）；0 = 原来的小车 PID 状态演示 */
 #define NAV_DEMO_ENABLE         1
 
+/* 1 = 只跑导航全图：到站不调用抓取/放置/扫码，也不等停站时间，直接下一站。
+   用来单独验证底盘路线和转弯；机械臂/视觉不参与。测完改回 0。 */
+#define NAV_SKIP_ACTIONS        1
+
+
 
 /*==================== 底盘 PID / 转弯 / 速度（原 car_pid.h） ====================*/
 /*===================== 控制周期 / 超时 =====================*/
@@ -141,6 +157,8 @@
 #define CAR_PID_SLOW_ZONE_MM     120.0f   /* 离目标这么近时 main.c 就别刷屏了 */
 
 /*===================== 定角参数 =====================*/
+/* 注意：默认 CAR_PID_TURN_USE_ENCODER = 1，下面这些旧速度环转弯参数
+   不参与转弯；位置模式参数看后面的 CAR_PID_TURN_ENC_*。 */
 #define CAR_PID_TURN_TOL_DEG     1.2f     /* 进入停稳判定的角度容差，速度不降 */
 #define CAR_PID_TURN_RATE_TOL    1.2f     /* 停稳判定的角速度阈值（度/秒） */
 #define CAR_PID_TURN_SLOW_DEG    30.0f    /* 目标 30 度内按 SLOW_W 限速，main.c 也不刷屏 */
@@ -150,8 +168,8 @@
 #define CAR_PID_TURN_FINE_W      70.0f    /* 最后 8 度的差速上限，保持速度 */
 #define CAR_PID_TURN_ACCEL_MM_S2 1600.0f  /* 转弯差速指令加速斜坡 mm/s^2；0 = 不限制 */
 #define CAR_PID_TURN_SETTLE_MS     300U   /* 到位后先主动刹住等这么久，再判断最终误差 */
-#define CAR_PID_TURN_FINAL_TOL_DEG 0.25f  /* 停稳后的最终容差，要求 <=0.3 */
-#define CAR_PID_TURN_MIN_ERR_DEG 0.25f     /* 误差大于这个角度就保底给最小速度，防止卡住少转 */
+#define CAR_PID_TURN_FINAL_TOL_DEG 0.4f   /* 停稳后的最终容差：0.25 -> 0.4，先压抖动 */
+#define CAR_PID_TURN_MIN_ERR_DEG 0.4f      /* 误差大于这个角度才给最小速度，减少末端来回蹭 */
 #define CAR_PID_TURN_MIN_W       40.0f    /* 接近目标的最小差速 mm/s */
 
 /* 转弯补偿：正值 = 多转，负值 = 少转，单位度。
@@ -237,7 +255,7 @@
      - 符号相反先查四轮方向（s_dir_fwd / s_pos_sign），
        驱动里已有保护：方向相反会自动退回纯陀螺仪。
    换轮子、改轮距后要重新标。 */
-#define CAR_PID_TURN_FUSE_W         0.5f    /* 0 = 纯陀螺仪，0.5 = 默认融合 */
+#define CAR_PID_TURN_FUSE_W         0.0f    /* 转弯快速模式不轮询轮编码器，先用纯陀螺仪 */
 
 /* 原地转的有效半径 = (前后轮距 + 左右轮距) / 2。
    两个距离不一样没关系，分别量"轮子中心到轮子中心"填下面两行，
@@ -246,6 +264,53 @@
 #define CAR_PID_TURN_TRACK_MM       170.0f  /* 左右轮距：左轮中心到右轮中心 mm */
 #define CAR_PID_TURN_WHEEL_EFF_MM   ((CAR_PID_TURN_WHEELBASE_MM + CAR_PID_TURN_TRACK_MM) * 0.5f)
 #define CAR_PID_TURN_WHEEL_GAIN     1.00f   /* 轮式转角整体标定系数 */
+
+/*===================== 转弯：步进位置模式（编码器闭环） ====================*/
+/* 1 = 转弯用四个步进的位置模式：按轮子弧长算固定脉冲，电机内部闭环走到位，
+       每次转弯轮子的行程完全一样；陀螺仪只在最后做绝对角度复核和微调。
+   0 = 回到原来的速度环 PID 转弯（保留作对比/应急）。 */
+#define CAR_PID_TURN_USE_ENCODER     1
+
+/* Emm 位置模式一圈的脉冲数：电机菜单细分 = 16 时是 3200。
+   菜单里细分改过，这里必须跟着改，否则转角和脉冲对不上。 */
+#define WHEEL_X_POS_PULSES_PER_REV   3200.0f
+
+/* 位置模式加减速参数 0~255，越大加速越快。
+   Emm 公式：每 1RPM 的加速时间 = (256-acc)*50us；
+   220 -> 1.8ms/RPM，到 96RPM 约 0.17s，和原来的加速时间接近。 */
+#define CAR_PID_TURN_ENC_ACC         220U
+
+/* 粗转到位后静置多久再读陀螺仪（ms），等机构回弹停稳。 */
+/* 粗转提前量（度）：位置模式停车瞬间车体会多滑一点。实测多转 1 度
+   就填 1.0（粗转先少转 1 度，滑完正好到目标）；变成少转就减到 0.5。 */
+#define CAR_PID_TURN_ENC_LEAD_DEG    1.0f
+
+#define CAR_PID_TURN_ENC_SETTLE_MS   180U
+
+/* 陀螺仪最终容差（度）。轮子位置分辨率约 0.024 度，
+   这里主要受陀螺仪噪声限制；0.2 度满足 0.3 度要求并留余量。 */
+#define CAR_PID_TURN_ENC_TOL_DEG     0.20f
+
+/* 末端微调：轮子线速度 mm/s、最多微调次数、单次最大角度。
+   微调也走位置模式，0.1 度也能走，不再靠 40mm/s 的最小速度硬顶。 */
+#define CAR_PID_TURN_ENC_TRIM_SPEED  70.0f
+#define CAR_PID_TURN_ENC_TRIM_MAX    4U
+#define CAR_PID_TURN_ENC_TRIM_MAX_DEG 15.0f
+
+/* 位置模式走完判定：两次 0x36 位置回包的变化小于多少个 0.1 度单位。
+   连续两次都小于这个值就认为轮子停稳（4 约等于 3.5 个位置脉冲）。 */
+#define CAR_PID_TURN_ENC_DONE_UNITS  4
+
+/* 首次大角度转弯后，用陀螺仪实测/指令自动修正弧长比例；
+   限幅防止异常数据把后续转弯带偏。 */
+#define CAR_PID_TURN_ENC_GAIN_MIN    0.70f
+#define CAR_PID_TURN_ENC_GAIN_MAX    1.40f
+
+/* 位置模式大角度（>135 度，主要是 180 度）实测残差补偿，单位度。
+   实测车头多转了 1 度就填 -1.0（少转 1 度）；少转了填 +1.0。
+   只影响 180 度这种大角度，90 度转弯不动。先 0，测完再填。 */
+#define CAR_PID_TURN_ENC_BIG_TRIM_DEG 0.0f
+
 
 /*==================== 导航（原 nav_route.c） ====================*/
 /*============================ 可调参数 ============================*/
@@ -257,11 +322,11 @@
 #define NAV_START_HEADING       180U
 
 #define NAV_LINE_SPEED          700     /* 直行速度 mm/s（原 550，四轮闭环步进可以跑快） */
-#define NAV_TURN_SPEED          400     /* 原地转弯速度 mm/s（原 350；最后 8 度仍按 70 收尾） */
+#define NAV_TURN_SPEED          400     /* 原地转弯速度 mm/s（位置模式按弧长走，末端陀螺仪复核） */
 
 /* 直线距离整体放大百分比：真车会打滑、实际走不到编码器算的距离，
    105 = 每段直线多走 5%。回启停区最后一段不加，免得顶墙。 */
-#define NAV_DIST_GAIN_PCT       100    /* 100 = 不放大；只靠每站的额外距离微调 */
+#define NAV_DIST_GAIN_PCT       80    /* 实测每段长约 25%（约 400mm），先压到 80；若变成短 400mm 说明不是比例误差 */
 
 /* 起步先斜走一段（车头方向不变），然后照常走 A* 路线。
    NAV_START_DIAG_SIDE：0 = 车头左前方，1 = 车头右前方。 */
@@ -277,7 +342,7 @@
 #define NAV_TURN_VERIFY_GAP_MS      100U   /* 每次采样间隔 */
 #define NAV_TURN_VERIFY_STILL_DEG   0.2f   /* 一次采样的 yaw 变化小于它算停稳 */
 #define NAV_TURN_VERIFY_MAX_MS      900U   /* 等停稳最多等这么久 */
-#define NAV_TURN_VERIFY_TOL_DEG     0.3f    /* 超过这个角度才补 */
+#define NAV_TURN_VERIFY_TOL_DEG     0.3f    /* 超过这个角度才补；位置模式转弯本身 0.2 度 */
 #define NAV_TURN_VERIFY_MAX         6U     /* 最多补几次，防止来回蹭 */
 #define NAV_TURN_VERIFY_SPEED       130    /* 补正转弯速度上限 */
 /* 绝对航向一致性门限：绝对目标和按模型该转的角度差超过它，

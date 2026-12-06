@@ -59,12 +59,32 @@
 void  WheelX_Init(void);                 /* 上电初始化一次：GPIO/USART/NVIC + 四个电机使能 */
 void  WheelX_Task(void);                 /* 主循环里勤调：解析位置回包、轮询位置 */
 void  WheelX_SetSpeedAll(const s16 *mms);/* 一次给四个轮子速度，单位 mm/s，+ = 车往前 */
+void  WheelX_SetFastUpdate(u8 fast);    /* 1 = 转弯快速模式：10ms、无轮询 */
+void  WheelX_EnableAll(void);           /* 四台重新使能（台架测试用） */
+void  WheelX_ClearStallAll(void);       /* 四台清一次堵转保护 */
+void  WheelX_SetSpeedAllNoSync(const s16 *mms); /* 不等同步触发，立即执行 */
+void  WheelX_SetSpeedOneNoSync(u8 idx, s16 mms); /* 单台立即执行 */
+void  WheelX_SetSpeedAllSpaced(const s16 *mms, u8 sync); /* 四轮帧间留 2ms */
+void  WheelX_SetBaud(u32 baud);          /* 运行中改波特率（台架测试） */
+void  WheelX_StopAllSlow(void);          /* 停止帧之间留间隔（台架测试） */
+void  WheelX_DirectionTest(void);        /* 上电四轮正转方向测试，不返回 */
 void  WheelX_StopAll(void);              /* 四个轮子速度给 0（闭环锁住） */
 s32   WheelX_GetCount(u8 id);            /* 位置计数，0.1°（Emm 已换算），车往前为正 */
 float WheelX_GetDistanceMM(u8 id);       /* 位置换算成轮子走过的 mm */
 float WheelX_GetSpeedMMS(u8 id);         /* 最近一次位置回包算出的轮速 mm/s */
 u8    WheelX_IsOnline(u8 id);            /* 1 = 最近收到过该电机的位置回包 */
+u8    WheelX_AnyOnline(void);            /* 1 = 四台中至少一台在回位置包（台架自检用） */
+u16   WheelX_RxCount(void);              /* 上电以来收到多少字节（台架诊断） */
 
 void  WheelX_IRQHandler(void);           /* USART6 中断，在 stm32f4xx_it.c 里转发 */
 
+
+void  WheelX_BenchTest(void);           /* 台架自检：不返回；测完把 WHEEL_BENCH_TEST_ENABLE 改回 0 */
+void  WheelX_LoopTest(void);            /* 串口回环：PC6-PC7 短接，D2 常亮=通过 */
+
+/* 位置模式相对移动：四个轮子各走 mm（+ = 向前），速度 mm/s，acc 0~255。
+   内部按 3200 脉冲/圈换算，四帧间隔 3ms，最后广播同步触发。 */
+void  WheelX_MoveRelativeMM(const float mm[4], float speed_mms, u8 acc);
+u8    WheelX_PosMoveBusy(void);          /* 1 = 位置模式还没走到位；0 = 到位/空闲 */
+u8    WheelX_PosMoveTimedOut(void);      /* 1 = 上一次位置移动超时，没正常到位 */
 #endif
