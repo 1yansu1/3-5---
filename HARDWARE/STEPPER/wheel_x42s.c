@@ -561,6 +561,44 @@ void WheelX_Task(void)
     }
 }
 
+/* 停车状态下同步读四台当前位置：CarPID 取基准前调用。
+   位置模式转弯后个别轮子的 0x36 回包可能没跟上，基准一旦取到旧值，
+   后面每一段直线都会多走/少走，跑几段后累计误差越来越大。 */
+void WheelX_SyncPositions(void)
+{
+    u8  i;
+    u32 t0;
+
+    /* 丢掉还没发完的速度/位置序列 */
+    s_tx_state      = 0U;
+    s_tx_idx        = 0U;
+    s_tx_start_tick = 0U;
+    s_move_state    = 0U;
+
+    if (Tick_Elapsed(s_last_tx_tick) < 2U)
+    {
+        delay_ms(2U);
+    }
+
+    /* 四台依次问位置，帧间隔 2ms，避免电机丢帧 */
+    for (i = 0U; i < WHEEL_X_NUM; i++)
+    {
+        WheelX_AskPos(i);
+        delay_ms(2U);
+    }
+
+    /* 等回包；等待期间手动跑解析器 */
+    t0 = Tick_Get();
+    while (Tick_Elapsed(t0) < 30U)
+    {
+        WheelX_Parse();
+        delay_ms(1U);
+    }
+
+    s_last_tx_tick = Tick_Get();
+    s_poll_tick    = Tick_Get();
+}
+
 void WheelX_SetSpeedAll(const s16 *mms)
 {
     u8 i;

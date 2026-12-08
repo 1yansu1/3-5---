@@ -226,4 +226,11 @@ s32 CarPID_GetRemainMM(void);
   */
 u8 CarPID_InSlowZone(void);
 
+
+/* 终点回启停区：记下起步斜走完成后的左右轮差（车头基准） */
+void  CarPID_HomeMark(void);
+
+/* 回到起点车头还需要转多少度（逆时针为正）；0 = 不用转/没有基准 */
+float CarPID_HomeTurnDeg(void);
+
 #endif

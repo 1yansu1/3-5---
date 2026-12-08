@@ -177,7 +177,7 @@
    只对 |角度| > 10 度的正常导航转弯生效，小角度修正不补。
    如果 180 度多转的量差不多是 90 度的两倍，那是比例误差，
    改上面的 CAR_PID_YAW_SCALE 更合适。0 = 不补偿 */
-#define CAR_PID_TURN_TRIM_DEG    +0.3f   /* 小角度多转 0.3 度，抵消“停在容差近边”的少量少转 */
+#define CAR_PID_TURN_TRIM_DEG    +2.0f   /* 小角度多转 0.3 度，抵消“停在容差近边”的少量少转 */
 /* 大角度转弯（>135 度，主要是 180 度）单独补偿，符号同上：正值 = 多转，负值 = 少转。
    实测 180 度偏多，填 -1.0 少转 1 度；还多就往 -1.5/-2.0 调，少转了就回 -0.5。 */
 #define CAR_PID_TURN_TRIM_BIG_DEG  -1.8f
@@ -225,12 +225,20 @@
    光靠 KP 会留下一个固定的小角度误差（一直斜着走），要靠积分把它消掉。
    原来的 KI 太小，积分要攒好几秒才见效，3 米走到后半段才掰回来，
    看起来就是"PID 调了也没什么用"。 */
-#define CAR_PID_YAW_KP           10.00f   /* 16 -> 10，降低航向环增益，抑制越晃越大 */
-#define CAR_PID_YAW_KI           3.50f
-#define CAR_PID_YAW_KD           0.80f
+#define CAR_PID_YAW_KP           8.00f   /* 5 -> 8：轮子卡一下时拉回来快一点 */
+#define CAR_PID_YAW_KI           2.00f   /* 1.5 -> 2.0：补稳态航向误差 */
+#define CAR_PID_YAW_KD           0.00f   /* 0.8 -> 0：去掉微分，避免 IMU 一抖就抽一下 */
 #define CAR_PID_YAW_I_LIMIT      50.0f    /* 限积分，防止长直线越积越大来回甩 */
-#define CAR_PID_YAW_DEADBAND     0.5f    /* 航向死区：小幅抖动不去较劲，直行更稳 */
-#define CAR_PID_YAW_W_MAX        120.0f   /* 250 -> 120，转向修正量上限，防止内侧轮被差速压到 0 */
+#define CAR_PID_YAW_DEADBAND     1.0f    /* 0.5 -> 1.0：1 度以内不修，减少来回抽 */
+#define CAR_PID_YAW_W_MAX        100.0f  /* 50 -> 100：最大差速加大，救轮子卡顿 */
+
+/* IMU 单次更新 yaw 跳太多（>这个角度）当成融合/数据毛刺，直接丢掉；
+   正常转弯最快约 124 度/秒，10ms 才 1.2 度，15 度不可能是真的。 */
+#define CAR_PID_YAW_MAX_STEP_DEG 15.0f
+
+/* 直行航向修正的差速斜坡（mm/s^2）：0 = 不限制。
+   300 表示从 0 加到 50mm/s 要 0.17 秒，避免车突然抽一下换方向。 */
+#define CAR_PID_YAW_ACCEL_MM_S2  450.0f  /* 300 -> 450：大误差时更快建立差速 */
 
 /* 被撞/打滑时航向误差会突然很大：先减速稳住方向，别一边高速一边抢方向 */
 #define CAR_PID_RECOVER_DEG      8.0f    /* 航向误差超过它进入恢复模式 */
@@ -251,25 +259,37 @@
    首次装车先原地转 90 度，对比 CarPID_GetTurnWheelDeg() 和
    CarPID_GetYawRel()：
      - 两者同号且大小接近（差 5% 以内）最好；
-     - 轮式明显偏大/偏小，调 CAR_PID_TURN_WHEEL_GAIN = 实际/轮式；
+     - 轮式明显偏大/偏小，调 CAR_PID_TURN_WHEEL_EFF_MM（实测有效半径）
      - 符号相反先查四轮方向（s_dir_fwd / s_pos_sign），
        驱动里已有保护：方向相反会自动退回纯陀螺仪。
    换轮子、改轮距后要重新标。 */
 #define CAR_PID_TURN_FUSE_W         0.0f    /* 转弯快速模式不轮询轮编码器，先用纯陀螺仪 */
 
-/* 原地转的有效半径 = (前后轮距 + 左右轮距) / 2。
-   两个距离不一样没关系，分别量"轮子中心到轮子中心"填下面两行，
-   有效半径会自动算。下面的 200/170 只是估值，量完改成实际值。 */
+/* 原地转的有效半径：按实测标定，不再由轴距/轮距推算。
+   理论几何值约 185mm，实测 187 少一点、189 多一点，取 188mm，剩下交给陀螺仪学习。
+   少转继续加大，多转减小（1mm 约对应 90° 转 0.3°）。 */
 #define CAR_PID_TURN_WHEELBASE_MM   200.0f  /* 前后轮距：前轮中心到后轮中心 mm */
 #define CAR_PID_TURN_TRACK_MM       170.0f  /* 左右轮距：左轮中心到右轮中心 mm */
-#define CAR_PID_TURN_WHEEL_EFF_MM   ((CAR_PID_TURN_WHEELBASE_MM + CAR_PID_TURN_TRACK_MM) * 0.5f)
-#define CAR_PID_TURN_WHEEL_GAIN     1.00f   /* 轮式转角整体标定系数 */
+#define CAR_PID_TURN_WHEEL_EFF_MM   188.0f  /* 实测标定：少转加大，多转减小，1mm 约对应 90° 转 0.3° */
 
 /*===================== 转弯：步进位置模式（编码器闭环） ====================*/
 /* 1 = 转弯用四个步进的位置模式：按轮子弧长算固定脉冲，电机内部闭环走到位，
        每次转弯轮子的行程完全一样；陀螺仪只在最后做绝对角度复核和微调。
    0 = 回到原来的速度环 PID 转弯（保留作对比/应急）。 */
 #define CAR_PID_TURN_USE_ENCODER     1
+
+/* 1 = 用陀螺仪实测每次转角，自动学习弧长比例，修正下一次转弯。
+       只改下一次的粗转弧长，不会转完再补转，仍然一次到位。
+   0 = 不学习，只按有效半径开环转。 */
+#define CAR_PID_TURN_ENC_GYRO_LEARN   1
+
+/* 每次学习吃掉多少比例误差：0.3 = 每次修正 30%，收敛稳一点。 */
+#define CAR_PID_TURN_ENC_LEARN_RATE   0.30f
+
+/* 弧长比例初始值：普通转弯先多转 2%，180 大角度先少转约 2.1%；
+   之后各自用陀螺仪学习，互不影响。 */
+#define CAR_PID_TURN_ENC_SCALE_INIT      1.02f
+#define CAR_PID_TURN_ENC_SCALE_BIG_INIT  0.976f
 
 /* Emm 位置模式一圈的脉冲数：电机菜单细分 = 16 时是 3200。
    菜单里细分改过，这里必须跟着改，否则转角和脉冲对不上。 */
@@ -281,35 +301,17 @@
 #define CAR_PID_TURN_ENC_ACC         220U
 
 /* 粗转到位后静置多久再读陀螺仪（ms），等机构回弹停稳。 */
-/* 粗转提前量（度）：位置模式停车瞬间车体会多滑一点。实测多转 1 度
-   就填 1.0（粗转先少转 1 度，滑完正好到目标）；变成少转就减到 0.5。 */
-#define CAR_PID_TURN_ENC_LEAD_DEG    1.0f
 
-#define CAR_PID_TURN_ENC_SETTLE_MS   180U
+#define CAR_PID_TURN_ENC_SETTLE_MS   300U   /* 粗转停稳后等这么久再结束，避免余振带进下一段 */
 
-/* 陀螺仪最终容差（度）。轮子位置分辨率约 0.024 度，
-   这里主要受陀螺仪噪声限制；0.2 度满足 0.3 度要求并留余量。 */
-#define CAR_PID_TURN_ENC_TOL_DEG     0.20f
 
-/* 末端微调：轮子线速度 mm/s、最多微调次数、单次最大角度。
-   微调也走位置模式，0.1 度也能走，不再靠 40mm/s 的最小速度硬顶。 */
-#define CAR_PID_TURN_ENC_TRIM_SPEED  70.0f
-#define CAR_PID_TURN_ENC_TRIM_MAX    4U
-#define CAR_PID_TURN_ENC_TRIM_MAX_DEG 15.0f
+
 
 /* 位置模式走完判定：两次 0x36 位置回包的变化小于多少个 0.1 度单位。
    连续两次都小于这个值就认为轮子停稳（4 约等于 3.5 个位置脉冲）。 */
 #define CAR_PID_TURN_ENC_DONE_UNITS  4
 
-/* 首次大角度转弯后，用陀螺仪实测/指令自动修正弧长比例；
-   限幅防止异常数据把后续转弯带偏。 */
-#define CAR_PID_TURN_ENC_GAIN_MIN    0.70f
-#define CAR_PID_TURN_ENC_GAIN_MAX    1.40f
 
-/* 位置模式大角度（>135 度，主要是 180 度）实测残差补偿，单位度。
-   实测车头多转了 1 度就填 -1.0（少转 1 度）；少转了填 +1.0。
-   只影响 180 度这种大角度，90 度转弯不动。先 0，测完再填。 */
-#define CAR_PID_TURN_ENC_BIG_TRIM_DEG 0.0f
 
 
 /*==================== 导航（原 nav_route.c） ====================*/
@@ -322,6 +324,18 @@
 #define NAV_START_HEADING       180U
 
 #define NAV_LINE_SPEED          700     /* 直行速度 mm/s（原 550，四轮闭环步进可以跑快） */
+/* 1 = 全程用横移/倒车代替 90 度转弯：车头保持当前任务角度，
+       只有站点需要换任务角度时才原地转（主要是 180 度）。
+   0 = 老逻辑：每一段先转到行进方向再走。 */
+#define NAV_USE_STRAFE          0
+
+#define NAV_STRAFE_SPEED        500   /* 横移速度 mm/s */
+#define NAV_BACK_SPEED          500   /* 倒车速度 mm/s */
+#define NAV_STRAFE_GAIN_PCT     100   /* 横移距离额外比例，100 = 不再额外缩放 */
+
+/* 横移方向：1 = CarPID 正方向就是向右；实测反了就改 -1。 */
+#define NAV_STRAFE_SIGN         (-1)
+
 #define NAV_TURN_SPEED          400     /* 原地转弯速度 mm/s（位置模式按弧长走，末端陀螺仪复核） */
 
 /* 直线距离整体放大百分比：真车会打滑、实际走不到编码器算的距离，
@@ -342,9 +356,9 @@
 #define NAV_TURN_VERIFY_GAP_MS      100U   /* 每次采样间隔 */
 #define NAV_TURN_VERIFY_STILL_DEG   0.2f   /* 一次采样的 yaw 变化小于它算停稳 */
 #define NAV_TURN_VERIFY_MAX_MS      900U   /* 等停稳最多等这么久 */
-#define NAV_TURN_VERIFY_TOL_DEG     0.3f    /* 超过这个角度才补；位置模式转弯本身 0.2 度 */
+#define NAV_TURN_VERIFY_TOL_DEG     3.0f    /* 转完偏差 >2 度才补一次，只救打滑 */
 #define NAV_TURN_VERIFY_MAX         6U     /* 最多补几次，防止来回蹭 */
-#define NAV_TURN_VERIFY_SPEED       130    /* 补正转弯速度上限 */
+#define NAV_TURN_VERIFY_SPEED       50     /* 导航复核修正也放慢，避免补一次又转过头 */
 /* 绝对航向一致性门限：绝对目标和按模型该转的角度差超过它，
    就认为基准不可信，先把基准重新锚定到当前车头，不硬纠。 */
 #define NAV_YAW_ANCHOR_TOL      15.0f
@@ -378,6 +392,9 @@
    完成后 Nav_ActionDone() 跳过剩余等待；其余点位只按这个时间停车。 */
 #define NAV_ACTION_PAUSE_MS     2500U
 #define NAV_HOME_PAUSE_MS       800U
+
+/* 终点用步进编码器回正车头时的转弯速度 mm/s */
+#define NAV_HOME_FIX_SPEED      100
 #define NAV_QR_WAIT_MS          4000U   /* 二维码位没扫到时最多等这么久，扫到立刻走 */
 
 /*==================== 麦轮混控（原 mecanum.h） ====================*/

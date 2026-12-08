@@ -89,21 +89,26 @@ static float s_yaw_rate        = 0.0f;      /* 滤波后的角速度，度/秒 */
 static u8    s_turn_settle    = 0U;   /* 0=正常，1=刹住等稳定，2=修正残留 */
 static u32   s_turn_settle_ms = 0U;   /* 开始刹住的时刻 */
 static float s_turn_cmd      = 0.0f;  /* 上一次输出的转弯差速，做加速斜坡用 */
+static float s_yaw_cmd       = 0.0f;  /* 上一次直行航向差速，做斜坡用 */
 
 /* 转弯融合：轮编码器算出来的转角 */
 static float s_turn_wheel_base_mm = 0.0f;   /* 转弯开始时的轮子里程基准 */
 static float s_turn_wheel_yaw0    = 0.0f;   /* 转弯开始时的陀螺仪 yaw */
 static float s_turn_wheel_deg     = 0.0f;   /* 本次转弯轮式转角（度） */
 static u8    s_turn_wheel_ok      = 0U;     /* 1 = 本次转弯基准有效 */
+/* 终点车头基准：起步斜走完成时的左右轮差 */
+static float s_home_wheel_diff = 0.0f;
+static u8    s_home_diff_ok = 0U;
 
 #if (CAR_PID_TURN_USE_ENCODER != 0)
-static u8    s_turn_enc_phase = 0U;   /* 0 空闲，1 粗转中，2 停稳复核，3 微调中 */
-static u8    s_turn_enc_moves = 0U;   /* 已微调次数 */
-static u8    s_turn_enc_learned = 0U; /* 本次粗转是否已标定弧长比例 */
+static u8    s_turn_enc_phase = 0U;   /* 0 空闲；1 粗转中；2 停稳等待 */
 static u32   s_turn_enc_wait_ms = 0U;
-static float s_turn_enc_yaw0 = 0.0f;  /* 本次转弯开始的 yaw */
-static float s_turn_enc_cmd_deg = 0.0f; /* 本次粗转指令角度 */
-static float s_enc_gain = CAR_PID_TURN_WHEEL_GAIN; /* 弧长 -> 实际转角比例 */
+#if (CAR_PID_TURN_ENC_GYRO_LEARN != 0)
+static float s_turn_enc_yaw0 = 0.0f;      /* 本次转弯开始时的 yaw */
+static float s_turn_enc_cmd_deg = 0.0f;   /* 本次指令转角 */
+static float s_turn_enc_scale = CAR_PID_TURN_ENC_SCALE_INIT;     /* 普通转弯弧长比例 */
+static float s_turn_enc_scale_big = CAR_PID_TURN_ENC_SCALE_BIG_INIT; /* >=135 度转弯弧长比例 */
+#endif
 #endif
 
 /* 编码器基准 / 轮速 */
@@ -191,6 +196,13 @@ static void CarPID_UpdateYaw(void)
     else
     {
         d = CarPID_Normalize180(raw - s_yaw_last_raw);
+
+        /* 单次跳变过大：当成 IMU 融合毛刺丢掉，不然航向环会突然抽一下 */
+        if ((d > CAR_PID_YAW_MAX_STEP_DEG) || (d < -CAR_PID_YAW_MAX_STEP_DEG))
+        {
+            d = 0.0f;
+        }
+
         s_yaw_cont    += d * CAR_PID_YAW_SCALE;
         s_yaw_last_raw = raw;
     }
@@ -338,6 +350,10 @@ static u8 CarPID_StartCommon(u8 mode)
     /* 同一时间只能有一套运动控制碰电机 */
     Motion_Abort();
 
+    /* 先把四轮最新位置读回来，再取本段基准；避免位置模式转弯后
+       基准用到旧值，导致后面每段直线越走越偏。 */
+    WheelX_SyncPositions();
+
     for (i = 0U; i < (u8)MOTOR_COUNT; i++)
     {
         c = WheelX_GetCount(i);
@@ -364,13 +380,12 @@ static u8 CarPID_StartCommon(u8 mode)
     s_turn_settle = 0U;
     s_turn_wheel_ok = 0U;
     s_turn_cmd    = 0.0f;
+    s_yaw_cmd     = 0.0f;
     s_turn_tol_use       = CAR_PID_TURN_TOL_DEG;
     s_turn_final_tol_use = CAR_PID_TURN_FINAL_TOL_DEG;
     s_turn_min_err_use   = CAR_PID_TURN_MIN_ERR_DEG;
 #if (CAR_PID_TURN_USE_ENCODER != 0)
     s_turn_enc_phase   = 0U;
-    s_turn_enc_moves   = 0U;
-    s_turn_enc_learned = 0U;
 #endif
     s_yaw_start   = s_yaw_cont;
 
@@ -548,6 +563,16 @@ static void CarPID_ControlDistance(float dt)
        直行时 s_diag_side = 0，只有 vx；
        横移时 vx = 0，只有 vy；
        vy 的方向由 CAR_PID_DIAG_VY_SIGN 决定（实车验证取 +1 才是右前方）。 */
+    /* 航向差速加斜坡：IMU 小抖动不会让车瞬间抽一下 */
+    if (CAR_PID_YAW_ACCEL_MM_S2 > 0.0f)
+    {
+        float ystep = CAR_PID_YAW_ACCEL_MM_S2 * dt;
+
+        if (w_ccw > (s_yaw_cmd + ystep)) { w_ccw = s_yaw_cmd + ystep; }
+        if (w_ccw < (s_yaw_cmd - ystep)) { w_ccw = s_yaw_cmd - ystep; }
+    }
+    s_yaw_cmd = w_ccw;
+
     if (s_strafe_side != 0)
     {
         vx = 0.0f;
@@ -598,8 +623,7 @@ static float CarPID_WheelYawNow(void)
 
     arc = CarPID_WheelTurnMM() - s_turn_wheel_base_mm;
 
-    s_turn_wheel_deg = arc * (57.29578f / CAR_PID_TURN_WHEEL_EFF_MM)
-                           * CAR_PID_TURN_WHEEL_GAIN;
+    s_turn_wheel_deg = arc * (57.29578f / CAR_PID_TURN_WHEEL_EFF_MM);
 
     return s_turn_wheel_yaw0 + s_turn_wheel_deg;
 }
@@ -650,7 +674,6 @@ static void CarPID_TurnEncoderMove(float deg, float speed)
 {
     float arc;
     float mm[4];
-    float gain;
     u8    i;
 
     if ((deg > -0.01f) && (deg < 0.01f))
@@ -658,11 +681,18 @@ static void CarPID_TurnEncoderMove(float deg, float speed)
         return;
     }
 
-    gain = s_enc_gain;
-    if (gain < 0.1f) { gain = 0.1f; }
-
     arc = ((deg > 0.0f) ? deg : -deg) * 0.01745329252f
-        * CAR_PID_TURN_WHEEL_EFF_MM / gain;
+        * CAR_PID_TURN_WHEEL_EFF_MM;
+#if (CAR_PID_TURN_ENC_GYRO_LEARN != 0)
+    if ((deg > 135.0f) || (deg < -135.0f))
+    {
+        arc *= s_turn_enc_scale_big;
+    }
+    else
+    {
+        arc *= s_turn_enc_scale;
+    }
+#endif
 
     /* 逆时针（deg > 0）：右轮 2/3 向前，左轮 0/1 向后 */
     for (i = 0U; i < 4U; i++)
@@ -680,16 +710,9 @@ static void CarPID_TurnEncoderMove(float deg, float speed)
     WheelX_MoveRelativeMM(mm, speed, (u8)CAR_PID_TURN_ENC_ACC);
 }
 
-/* 位置模式转弯状态机：
-   1/3 等轮子到位 -> 2 停稳读陀螺仪 -> 容差内结束，否则按误差再走一小段。 */
+/* 位置模式转角：粗转到位 -> 停稳 -> 直接完成，不做任何末端修正。 */
 static void CarPID_ControlTurnEncoder(float dt, float dt_rate)
 {
-    float err;
-    float actual;
-    float corr;
-    float g;
-    float ratio;
-
     (void)dt;
     (void)dt_rate;
 
@@ -699,14 +722,7 @@ static void CarPID_ControlTurnEncoder(float dt, float dt_rate)
         return;
     }
 
-    /* 轮式转角显示值继续更新，方便屏幕/日志核对 */
-    (void)CarPID_WheelYawNow();
-
-    err = s_turn_target_abs - s_yaw_cont;
-    s_remain_yaw     = err;
-    s_turn_err_final = err;
-
-    if ((s_turn_enc_phase == 1U) || (s_turn_enc_phase == 3U))
+    if (s_turn_enc_phase == 1U)
     {
         if (WheelX_PosMoveBusy() != 0U)
         {
@@ -723,63 +739,38 @@ static void CarPID_ControlTurnEncoder(float dt, float dt_rate)
         return;
     }
 
-    /* 停稳再读，避免刚停下时的机械回弹被当成误差 */
+    /* 停稳后再结束，避免车体余振带进下一段直线 */
     if (Tick_Elapsed(s_turn_enc_wait_ms) < CAR_PID_TURN_ENC_SETTLE_MS)
     {
         return;
     }
 
-    /* 停稳后：用陀螺仪实测转角和指令转角修正弧长比例。
-       只学一次，取 90/180 度这种大角度，噪声影响小。 */
-    if ((s_turn_enc_moves == 0U) && (s_turn_enc_learned == 0U))
+#if (CAR_PID_TURN_ENC_GYRO_LEARN != 0)
+    /* 用陀螺仪实测本次实际转过的角度，学习弧长比例，供下一次转弯用。
+       这里只测量、不改动作，所以仍然是一次转到位。 */
     {
-        s_turn_enc_learned = 1U;
-        actual = s_yaw_cont - s_turn_enc_yaw0;
+        float actual = s_yaw_cont - s_turn_enc_yaw0;
+        float cmd    = s_turn_enc_cmd_deg;
+        float ratio;
 
         if ((WheelX_PosMoveTimedOut() == 0U) &&
-            (CarPID_AbsF(s_turn_enc_cmd_deg) > 45.0f) &&
-            (CarPID_AbsF(actual) > (0.65f * CarPID_AbsF(s_turn_enc_cmd_deg))) &&
-            (CarPID_AbsF(actual) < (1.50f * CarPID_AbsF(s_turn_enc_cmd_deg))) &&
-            ((actual * s_turn_enc_cmd_deg) > 0.0f))
+            (CarPID_AbsF(cmd) > 135.0f) &&
+            (CarPID_AbsF(actual) > (0.70f * CarPID_AbsF(cmd))) &&
+            (CarPID_AbsF(actual) < (1.30f * CarPID_AbsF(cmd))) &&
+            ((actual * cmd) > 0.0f))
         {
-            ratio = actual / s_turn_enc_cmd_deg;
+            ratio = cmd / actual;
 
-            /* 只修“轮径/弧长”这种比例误差（>5%）；停车滑过 1 度
-               这种小残差交给前面的 LEAD，别让自动标定把 LEAD 抵消掉。 */
-            if ((ratio < 0.95f) || (ratio > 1.05f))
-            {
-                g = s_enc_gain * ratio;
-                if (g < CAR_PID_TURN_ENC_GAIN_MIN) { g = CAR_PID_TURN_ENC_GAIN_MIN; }
-                if (g > CAR_PID_TURN_ENC_GAIN_MAX) { g = CAR_PID_TURN_ENC_GAIN_MAX; }
-                s_enc_gain = g;
-            }
+            s_turn_enc_scale_big *= (1.0f + CAR_PID_TURN_ENC_LEARN_RATE * (ratio - 1.0f));
+            if (s_turn_enc_scale_big < 0.90f) { s_turn_enc_scale_big = 0.90f; }
+            if (s_turn_enc_scale_big > 1.15f) { s_turn_enc_scale_big = 1.15f; }
         }
-    }
 
-    err = s_turn_target_abs - s_yaw_cont;
-    s_remain_yaw     = err;
-    s_turn_err_final = err;
-
-    if ((CarPID_AbsF(err) <= CAR_PID_TURN_ENC_TOL_DEG) ||
-        (s_turn_enc_moves >= CAR_PID_TURN_ENC_TRIM_MAX))
-    {
-        CarPID_Finish(CARPID_DONE);
-        return;
+        s_turn_err_final = cmd - actual;   /* 正 = 少转，负 = 多转 */
     }
+#endif
 
-    corr = err;
-    if (corr > CAR_PID_TURN_ENC_TRIM_MAX_DEG)
-    {
-        corr = CAR_PID_TURN_ENC_TRIM_MAX_DEG;
-    }
-    if (corr < -CAR_PID_TURN_ENC_TRIM_MAX_DEG)
-    {
-        corr = -CAR_PID_TURN_ENC_TRIM_MAX_DEG;
-    }
-
-    CarPID_TurnEncoderMove(corr, CAR_PID_TURN_ENC_TRIM_SPEED);
-    s_turn_enc_moves++;
-    s_turn_enc_phase = 3U;
+    CarPID_Finish(CARPID_DONE);
 }
 #endif
 
@@ -997,12 +988,11 @@ void CarPID_Init(void)
     s_turn_err_final = 0.0f;
 #if (CAR_PID_TURN_USE_ENCODER != 0)
     s_turn_enc_phase   = 0U;
-    s_turn_enc_moves   = 0U;
-    s_turn_enc_learned = 0U;
     s_turn_enc_wait_ms = 0U;
-    s_turn_enc_yaw0    = 0.0f;
-    s_turn_enc_cmd_deg = 0.0f;
-    s_enc_gain         = CAR_PID_TURN_WHEEL_GAIN;
+#if (CAR_PID_TURN_ENC_GYRO_LEARN != 0)
+    s_turn_enc_scale       = CAR_PID_TURN_ENC_SCALE_INIT;
+    s_turn_enc_scale_big   = CAR_PID_TURN_ENC_SCALE_BIG_INIT;
+#endif
 #endif
     s_next_yaw       = 0.0f;
     s_cruise       = 0.0f;
@@ -1245,8 +1235,6 @@ u8 CarPID_TurnAngleExtra(float yaw_deg, s16 speed, float extra_more_deg)
 {
 #if (CAR_PID_TURN_USE_ENCODER == 0)
     float mag;
-#else
-    float coarse;
 #endif
     if (yaw_deg == 0.0f)
     {
@@ -1301,13 +1289,8 @@ u8 CarPID_TurnAngleExtra(float yaw_deg, s16 speed, float extra_more_deg)
     }
 
 #else
-    /* 位置模式：转角由编码器弧长保证，只保留 180 度大角度的实测微调 */
+    /* 位置模式转弯：指令多少度就转多少度，不做任何角度补偿 */
     s_turn_trim_deg = 0.0f;
-    if ((yaw_deg > 135.0f) || (yaw_deg < -135.0f))
-    {
-        s_turn_trim_deg = (yaw_deg > 0.0f) ? ( CAR_PID_TURN_ENC_BIG_TRIM_DEG)
-                                           : (-CAR_PID_TURN_ENC_BIG_TRIM_DEG);
-    }
     (void)extra_more_deg;
 #endif
 
@@ -1325,28 +1308,12 @@ u8 CarPID_TurnAngleExtra(float yaw_deg, s16 speed, float extra_more_deg)
     PID_SetOutputLimit(&s_turn_pid, -s_cruise, s_cruise);
 
 #if (CAR_PID_TURN_USE_ENCODER != 0)
+#if (CAR_PID_TURN_ENC_GYRO_LEARN != 0)
     s_turn_enc_yaw0    = s_yaw_start;
     s_turn_enc_cmd_deg = yaw_deg;
-    s_turn_enc_moves   = 0U;
-    s_turn_enc_learned = 0U;
-    s_turn_enc_phase   = 1U;
-
-    /* 粗转先少走 LEAD 度，抵消位置模式停车时车体的滑行；
-       最终目标仍是由陀螺仪复核的精确角度。 */
-    coarse = yaw_deg;
-    if (coarse > CAR_PID_TURN_ENC_LEAD_DEG)
-    {
-        coarse -= CAR_PID_TURN_ENC_LEAD_DEG;
-    }
-    else if (coarse < -CAR_PID_TURN_ENC_LEAD_DEG)
-    {
-        coarse += CAR_PID_TURN_ENC_LEAD_DEG;
-    }
-    else
-    {
-        coarse = 0.0f;
-    }
-    CarPID_TurnEncoderMove(coarse, (float)speed);
+#endif
+    s_turn_enc_phase = 1U;
+    CarPID_TurnEncoderMove(yaw_deg, (float)speed);
 #endif
 
     return 1U;
@@ -1415,6 +1382,37 @@ CarPIDState_t CarPID_GetState(void)
     return s_state;
 }
 
+/* 记下起点车头对应的左右轮差（起步斜走完成后调用） */
+void CarPID_HomeMark(void)
+{
+    float l;
+    float r;
+
+    l = 0.5f * (WheelX_GetDistanceMM(0) + WheelX_GetDistanceMM(1));
+    r = 0.5f * (WheelX_GetDistanceMM(2) + WheelX_GetDistanceMM(3));
+    s_home_wheel_diff = 0.5f * (r - l);
+    s_home_diff_ok = 1U;
+}
+
+/* 回到起点车头还需要转多少度（逆时针为正）；0 = 不用转/没有基准 */
+float CarPID_HomeTurnDeg(void)
+{
+    float l;
+    float r;
+    float diff;
+
+    if (s_home_diff_ok == 0U)
+    {
+        return 0.0f;
+    }
+
+    l = 0.5f * (WheelX_GetDistanceMM(0) + WheelX_GetDistanceMM(1));
+    r = 0.5f * (WheelX_GetDistanceMM(2) + WheelX_GetDistanceMM(3));
+    diff = (0.5f * (r - l)) - s_home_wheel_diff;
+
+    return -(diff * (57.29578f / CAR_PID_TURN_WHEEL_EFF_MM));
+}
+
 float CarPID_GetYaw(void)
 {
     return s_yaw_cont;
@@ -1440,9 +1438,8 @@ float CarPID_GetTurnError(void)
     return s_turn_err_final;
 }
 
-/* 本次转弯轮编码器算出的转角（度，逆时针为正）。
-   标定：保持 CAR_PID_TURN_FUSE_W = 0 转 90 度，和 CarPID_GetYawRel() 对比，
-   差多少就调 CAR_PID_TURN_WHEEL_GAIN（实际/轮式）。 */
+/* 轮式转角（度）。标定方法：原地转 90 度，与 CarPID_GetYawRel() 对比，
+   差多少调 CAR_PID_TURN_WHEEL_EFF_MM（有效半径）。 */
 float CarPID_GetTurnWheelDeg(void)
 {
     return s_turn_wheel_deg;

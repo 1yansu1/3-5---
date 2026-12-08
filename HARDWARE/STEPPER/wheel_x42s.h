@@ -87,4 +87,5 @@ void  WheelX_LoopTest(void);            /* 串口回环：PC6-PC7 短接，D2 常亮=通过 
 void  WheelX_MoveRelativeMM(const float mm[4], float speed_mms, u8 acc);
 u8    WheelX_PosMoveBusy(void);          /* 1 = 位置模式还没走到位；0 = 到位/空闲 */
 u8    WheelX_PosMoveTimedOut(void);      /* 1 = 上一次位置移动超时，没正常到位 */
+void  WheelX_SyncPositions(void);         /* 停车时同步刷新四台位置，取基准前调用 */
 #endif

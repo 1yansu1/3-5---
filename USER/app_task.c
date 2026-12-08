@@ -2419,7 +2419,7 @@ static void Place_SendDebug(float ang, s32 yerr, s32 xerr, u8 mv)
    第 1~4 条在抓取前执行；第 5~15、16~26、27~38 条分三段执行。 */
 SeqAction_t actions[] =
 {
-    { ACT_STEPPER1, +2.0f },   /* 第 1 条：步进电机 1 正转 2.0 圈（初始化，只跑一次） */
+    { ACT_STEPPER1, +1.6f },   /* 第 1 条：步进电机 1 正转 1.6 圈（初始化，只跑一次） */
     { ACT_STEPPER2, +1.2f },   /* 第 2 条：步进电机 2 正转 1.2 圈（抓取前，先于 1 号舵机） */
     { ACT_SERVO3,   100.0f },   /* 第 3 条：3 号舵机 -> 100°（抓取前，先于 1 号舵机） */
     { ACT_SERVO1,   70.0f },   /* 第 4 条：1 号舵机 -> 70° */
