@@ -57,17 +57,19 @@ typedef struct
    栅格坐标 = 50mm/格，中心 (cx*50+25, cy*50+25)。 */
 static NavStop_t s_route[] =
 {
-    /* cx  cy  heading  action                 pause */
-    { 40U, 25U,   0U,   NAV_ACT_QR,           1000U,   0,   0,   0,   0},  /* 二维码板前，车头朝图右 */
-    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS,  -80, 160,  80, -40},  /* 原料区，车头朝图右；末段 -80，向右 +160，向左 +80，首段 -40 */
-    { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,  -70,   0,   0,   0},  /* 粗加工区，车头朝图左（左侧对着粗加工区）：放 3 个 */
-    { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                    0,   0,   0,   0},  /* 原地取 3 个（同朝向） */
-    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS,  -50,   0,  50,  -70},  /* 暂存区，车头朝图左：放 3 个 */
-    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, -200, 230, -20, -100},  /* 第二批原料区：末段 -200，向右 +230，向左 -20，首段 -100 */
-    { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS,  -70,   0,   0,   0},
-    { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                    0,   0,   0,   0},
-    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS,  -50,   0,  50,  -70},  /* 第二批码垛 */
-    { 44U,  3U, 180U,   NAV_ACT_HOME,         NAV_HOME_PAUSE_MS,     0,   0,   0,   0}     /* 回启停区 1 */
+    /* cx  cy  heading  action                 pause                extra_mm extra_r extra_l extra_first
+       所有站统一按 50mm/格 × NAV_DIST_GAIN_PCT 走；个别分段微调用 extra_*，
+       数值集中在 app_config.h 的 NAV_QR_RAW_2ND_MM / NAV_ROUGH_STORE_2ND_MM。 */
+    { 40U, 25U,   0U,   NAV_ACT_QR,           1000U,               0, 0, 0, 0},  /* 二维码板前 */
+    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, 0, 0, NAV_QR_RAW_2ND_MM, 0},  /* 原料区：第二段（左/现场向上）多走 */
+    { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS, 0, 0, 0, 0},  /* 粗加工区 */
+    { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                  0, 0, 0, 0},  /* 原地取 */
+    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, NAV_ROUGH_STORE_2ND_MM, 0, 0, 70},  /* 暂存区：第二段（上/现场向右）多走，第一段仍补 70 */
+    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, 0, 0, 0, -NAV_ROUGH_STORE_2ND_MM},  /* 第二批原料区：第一段（上/现场向右）少走，抵消上一站 */
+    { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS, 0, 0, 0, 0},
+    { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                  0, 0, 0, 0},
+    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, NAV_ROUGH_STORE_2ND_MM, 0, 0, 70},  /* 第二批暂存区：同上 */
+    { 44U,  3U, 180U,   NAV_ACT_HOME,         NAV_HOME_PAUSE_MS,   0, 0, 0, 0}   /* 回启停区 1 */
 };
 
 #define NAV_STOP_COUNT  (sizeof(s_route) / sizeof(s_route[0]))
@@ -125,6 +127,7 @@ static u8  s_diag_side = NAV_START_DIAG_SIDE;       /* 起步斜走方向 */
 static float s_yaw_ref;      /* 导航启动时的车头绝对角度（基准） */
 static u8    s_yaw_ref_ok;   /* 1 = 基准已记录 */
 static s16 s_pending_heading;
+static s16 s_path_start_heading = 0;   /* 本次路径开始时的 heading，用于判断整段是不是 180 */
 static u8  s_after_turn;
 static u32 s_pause_tick;
 static u8  s_action_wait = 0U;   /* 1 = 正在等外部动作（原料区抓取）完成 */
@@ -156,6 +159,13 @@ static void Nav_ActionBegin(u8 action)
     s_action_wait = 0U;
     s_action_skip = 0U;
 #if (NAV_SKIP_ACTIONS != 0)
+#if (RAW_MID_TURN_TEST != 0)
+    if (action == NAV_ACT_PICK_RAW)
+    {
+        s_action_wait = 1U;
+        return;
+    }
+#endif
     (void)action;
     s_action_skip = 1U;      /* 跳过动作和停站时间，直接下一站 */
     return;
@@ -222,6 +232,16 @@ u8 Nav_ActionIsQr(void)
 }
 
 /* main 通知：动作完成，可以继续走 */
+u8 Nav_ActionIsRaw(void)
+{
+    if ((s_action_wait == 0U) || (s_stop_idx >= NAV_STOP_COUNT))
+    {
+        return 0U;
+    }
+
+    return (s_route[s_stop_idx].action == NAV_ACT_PICK_RAW) ? 1U : 0U;
+}
+
 void Nav_ActionDone(void)
 {
     s_action_wait = 0U;
@@ -348,6 +368,13 @@ static float Nav_YawNearest(float yaw_target)
    不会一个弯一个弯地攒误差。绝对目标和模型差太多时先重新锚定基准。 */
 
 
+/* 转弯总流程（当前 CAR_PID_TURN_USE_ENCODER=1, NAV_TURN_GYRO_MIN_DEG=1000）：
+   1) 目标 heading 与当前 heading 差 d，delta = -d（航向顺时针为正，yaw 逆时针为正）；
+   2) 所有转弯 s_turn_verify_use_gyro=0，delta 用名义相对角度，不读绝对基准；
+   3) CarPID_TurnAngleExtra -> X42S 位置模式固定弧长；extra 补偿在编码器模式下被忽略；
+   4) WAIT_TURN 等 CarPID_DONE；编码器转完后由 CarPID 内部做 IMU 闭环修正，Nav 不再复核；
+   5) 下一段直行再由 s_yaw_pid 把绝对航向拉回（死区 0.5 度）。
+   陀螺仪复核分支（s_turn_verify_use_gyro=1）目前不会进入，保留给调试用。 */
 static void Nav_StartTurn(s16 target, u8 after)
 {
     s16 d;
@@ -377,16 +404,17 @@ static void Nav_StartTurn(s16 target, u8 after)
 
     delta = (float)(-d);
 
-    /* 90 度转弯不用陀螺仪：按名义相对角度、编码器直接转；
-       180 度大角度才启用陀螺仪绝对航向复核。 */
+    /* 转弯默认编码器主导：按名义相对角度转；
+       NAV_TURN_GYRO_MIN_DEG 设 1000 时所有转弯都不用陀螺仪。 */
     mag = (delta > 0.0f) ? delta : -delta;
-    s_turn_verify_use_gyro = (mag > 135.0f) ? 1U : 0U;
+    s_turn_verify_use_gyro = (mag > NAV_TURN_GYRO_MIN_DEG) ? 1U : 0U;
     done_ref = (s_turn_verify_use_gyro != 0U) ? 0U : 1U;
     s_turn_verify_done_ref = done_ref;
 
-    /* 粗加工区之后不再拿绝对航向 df 来改转角：
-       导航基准会在每个站点重新锚定，绝对航向可能被之前的转角误差带偏；
-       这一段直接按名义相对角度转，交给编码器。 */
+    /* 只用相对角度：绝对航向会被陀螺仪晃动/漂移带偏，
+       所以这里不拿 df 改转角；每次转弯都相对当前车头的名义角度。
+       NAV_TURN_GYRO_MIN_DEG=1000 时 done_ref=1，本分支不执行；
+       保留它只是给以后需要陀螺仪复核的场合。 */
     if ((done_ref == 0U) && (s_yaw_ref_ok != 0U))
     {
         float df = Nav_HeadingToYaw(target) - CarPID_GetYaw();
@@ -414,6 +442,12 @@ static void Nav_StartTurn(s16 target, u8 after)
 #if (CAR_PID_TURN_USE_ENCODER == 0)
         extra += NAV_CW_TURN_TRIM_DEG * ((-delta) / 90.0f);
 #endif
+    }
+
+    /* 启停区 2 的顺时针转弯实测比启停区 1 更偏多，再单独少转一点。 */
+    if ((s_start_idx == 1U) && (delta < 0.0f))
+    {
+        extra -= NAV_ZONE2_CW_EXTRA_DEG;
     }
 
     if (CarPID_TurnAngleExtra(delta, speed, extra) == 0U)
@@ -472,6 +506,16 @@ void Nav_Start(void)
     }
 
     Nav_SetState(NAV_ST_DIAG);
+}
+
+void Nav_SetHeading(s16 heading)
+{
+    while (heading < 0)
+    {
+        heading += 360;
+    }
+    heading = (s16)(heading % 360);
+    s_heading = heading;
 }
 
 void Nav_Stop(void)
@@ -644,11 +688,19 @@ void Nav_Task(void)
 
 
         case NAV_ST_PLAN:
-            /* 车在站点停稳，模块 yaw 此刻最准：重新锚定基准，
-               把上一段运动中积累的漂移清零，不会一站一站叠加。 */
-            /* 绝对航向基准不再按站点重新锚定。
-               重新锚定会把上一转的误差吃进基准，后面所有转弯都跟着偏；
-               基准只在 Nav_Start 建立，由每个弯的绝对航向复核维护。 */
+            /* 绝对航向基准默认不在站点重新锚定，避免把上一转误差吃进基准。
+               例外：粗加工区/暂存区视觉对位完成——对位后的车头就是新的绝对角度。 */
+            if ((s_yaw_ref_ok != 0U) &&
+                (CarPID_GetState() != CARPID_RUNNING) &&
+                (s_stop_idx > 0U) &&
+                ((s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_ROUGH) ||
+                 (s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_STORE)))
+            {
+                s_yaw_ref = CarPID_GetYaw()
+                          + (float)((s16)s_heading - s_start_heading);
+            }
+
+            s_path_start_heading = s_heading;
 
             if ((s_cx == stop->cx) && (s_cy == stop->cy))
             {
@@ -716,6 +768,7 @@ void Nav_Task(void)
                 float dy;
 
                 /* 90 度转弯不用陀螺仪：CarPID 转完直接收尾，不采 yaw */
+                /* 当前配置恒为 0：Nav 不做陀螺仪复核；闭环修正在 CarPID 内部完成。 */
                 if (s_turn_verify_use_gyro == 0U)
                 {
                     Nav_FinishTurn();
@@ -812,11 +865,8 @@ void Nav_Task(void)
             {
                 dist = (u16)(s_runs[s_run_idx].steps * NAV_CELL_MM);
 
-                /* 距离标定：补偿轮子打滑，最后回启停区那段不加 */
-                if (stop->action != NAV_ACT_HOME)
-                {
-                    dist = (u16)(((u32)dist * NAV_DIST_GAIN_PCT) / 100U);
-                }
+                /* 所有直线段统一按 50mm/格 × 增益，回启停区也一样 */
+                dist = (u16)(((u32)dist * NAV_DIST_GAIN_PCT) / 100U);
 
                 /* 最后一段可以再多走一点（用于 869 这种非整格距离） */
                 if ((u8)(s_run_idx + 1U) >= s_run_count)
@@ -846,6 +896,7 @@ void Nav_Task(void)
                 }
 #endif
 
+#if (NAV_STRAIGHT_USE_ABS != 0)
                 if (s_yaw_ref_ok != 0U)
                 {
 #if (NAV_USE_STRAFE != 0)
@@ -862,10 +913,21 @@ void Nav_Task(void)
                        按当前车头直行，避免整段路乱拐。 */
                     if ((df <= NAV_YAW_ANCHOR_TOL) && (df >= -NAV_YAW_ANCHOR_TOL))
                     {
-                        /* 取最近的等价角度，否则会差 360 度、多转一圈 */
-                        CarPID_SetNextYawTarget(CarPID_GetYaw() + df);
+                        if ((df > NAV_STRAIGHT_YAW_DEADBAND_DEG) ||
+                            (df < -NAV_STRAIGHT_YAW_DEADBAND_DEG))
+                        {
+                            /* 取最近的等价角度，否则会差 360 度、多转一圈 */
+                            CarPID_SetNextYawTarget(CarPID_GetYaw() + df);
+                        }
+                        else
+                        {
+                            /* 小偏差保持当前车头，不在直线起步时猛拽一下 */
+                            CarPID_SetNextYawTarget(CarPID_GetYaw());
+                        }
                     }
                 }
+#endif
+
 
 #if (NAV_USE_STRAFE != 0)
                 if (s_run_delta == 1U)
@@ -947,6 +1009,18 @@ void Nav_Task(void)
                         s_qr_back_ok      = 1U;
                     }
 #endif
+                    s_turn_extra_deg = 0.0f;
+                    {
+                        s16 total = (s16)stop->heading - s_path_start_heading;
+
+                        while (total > 180)  { total -= 360; }
+                        while (total < -180) { total += 360; }
+
+                        if ((total > 135) || (total < -135))
+                        {
+                            s_turn_extra_deg = NAV_TURN_180_TRIM_DEG;
+                        }
+                    }
                     Nav_StartTurn(stop->heading, NAV_ST_PAUSE);
                 }
             }
@@ -1029,9 +1103,14 @@ void Nav_Task(void)
                 }
 
                 /* 回转按绝对角度回，不加转弯补偿 */
+#if (CAR_PID_TURN_USE_ENCODER == 0)
                 mag = (d > 0.0f) ? d : -d;
                 if (mag > 135.0f)     { cancel = -CAR_PID_TURN_TRIM_BIG_DEG; }
                 else if (mag > 10.0f) { cancel = -CAR_PID_TURN_TRIM_DEG; }
+#else
+                (void)mag;
+                cancel = (d < 0.0f) ? (-NAV_ZONE2_CW_EXTRA_DEG) : 0.0f;
+#endif
 
                 if (CarPID_TurnAngleExtra(d, (s16)NAV_TURN_SPEED, cancel) == 0U)
                 {

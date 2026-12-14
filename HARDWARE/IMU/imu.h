@@ -59,7 +59,40 @@
 //   CAR_PID_YAW_SIGN 改成 -1.0f，不要在这个文件里改，免得两处符号打架。
 //////////////////////////////////////////////////////////////////////////////////
 
-/*===================== 引脚定义（换线只改这一段） =====================*/
+/*===================== UART mode (default) =====================*/
+/* PD10/PD11 have no USART TX/RX alternate function on STM32F407
+   (only USART3_CK/USART3_CTS), so this is a timer-based software UART:
+     PD10 (old SCL) = MCU TX -> module RX
+     PD11 (old SDA) = MCU RX <- module TX
+   115200 8N1. Set IMU_USE_UART to 0 to restore the old I2C driver. */
+#define IMU_USE_UART            1
+#define IMU_UART_BAUD           115200U
+#define IMU_UART_TX_PIN         GPIO_Pin_10
+#define IMU_UART_RX_PIN         GPIO_Pin_11
+
+void IMU_SoftUart_Init(void);
+void IMU_SoftUart_Poll(void);
+u8   IMU_SoftUart_IsAlive(void);
+u8   IMU_SoftUart_TakeEuler(float out[3]);
+u32  IMU_SoftUart_LastFrameAge(void);
+void IMU_SoftUart_RequestEuler(void);
+void IMU_SoftUart_ExtiIRQHandler(void);
+void IMU_SoftUart_TimerIRQHandler(void);
+
+/* Debug counters for Keil Watch / USART1 debug text. */
+typedef struct
+{
+    volatile u32 rx_bytes;        /* bytes popped from the UART ring */
+    volatile u32 frames;          /* checksum-valid frames (any function) */
+    volatile u32 euler_frames;    /* valid 0x26 Euler frames */
+    volatile u32 checksum_errors; /* bad checksum frames */
+    volatile u8  alive;           /* 1 = Euler frame within 500ms */
+    volatile float yaw;           /* last valid Euler yaw, degrees */
+} imu_uart_debug_t;
+
+extern imu_uart_debug_t g_imu_uart_dbg;
+
+/*===================== 引脚定义(这里只定义一次) =====================*/
 #define IMU_I2C_SCL_PIN         GPIO_Pin_10
 #define IMU_I2C_SDA_PIN         GPIO_Pin_11
 #define IMU_I2C_GPIO_CLK        RCC_AHB1Periph_GPIOD

@@ -30,6 +30,89 @@
 #include <stdio.h>            /* sprintf：放置对位调试行 */
 #include "app_config.h"
 #include "app_task.h"
+#include "radar_app.h"
+
+#if (RAW_MID_TURN_TEST != 0)
+/* Raw-area experiment:
+   1) record A, turn -180 (through the route's 90-deg escape heading)
+   2) grab
+   3) record B at the end of the 180, then turn back by (A-B)/2
+      so the car ends at the midpoint of the actual 180.
+   The caller then tells Nav that the car is at nominal heading 90. */
+static u8 RawMidTurn_Task(const SeqParams_t *seq, const SeqAction_t *actions, u8 action_count)
+{
+    static u8    state = 0U;
+    static float yaw_a = 0.0f;
+    static float yaw_b = 0.0f;
+    static u8    mid_ok = 0U;
+    CarPIDState_t cs;
+    float rel;
+
+    if (state == 0U)
+    {
+        yaw_a = CarPID_GetYaw();
+        mid_ok = 0U;
+
+        if (CarPID_TurnAngleExtra(-180.0f, (s16)NAV_TURN_SPEED, 0.0f) != 0U)
+        {
+            state = 1U;
+        }
+        else
+        {
+            state = 2U;         /* turn could not start: grab without it */
+        }
+        return 0U;
+    }
+
+    if (state == 1U)
+    {
+        cs = CarPID_GetState();
+        if (cs == CARPID_DONE)
+        {
+            yaw_b = CarPID_GetYaw();
+            mid_ok = 1U;
+            state = 2U;
+        }
+        else if ((cs == CARPID_TIMEOUT) || (cs == CARPID_ERROR) || (cs == CARPID_ABORTED))
+        {
+            state = 2U;
+        }
+        return 0U;
+    }
+
+    if (state == 2U)
+    {
+        if (Grab_Task(seq, actions, action_count) != 0U)
+        {
+            if (mid_ok != 0U)
+            {
+                rel = 0.5f * (yaw_a - yaw_b);
+                if (CarPID_TurnAngleExtra(rel, (s16)NAV_TURN_SPEED, 0.0f) != 0U)
+                {
+                    state = 3U;
+                    return 0U;
+                }
+            }
+            state = 4U;
+        }
+        return 0U;
+    }
+
+    if (state == 3U)
+    {
+        cs = CarPID_GetState();
+        if ((cs == CARPID_DONE) || (cs == CARPID_TIMEOUT) ||
+            (cs == CARPID_ERROR) || (cs == CARPID_ABORTED))
+        {
+            state = 4U;
+        }
+        return 0U;
+    }
+
+    state = 0U;
+    return 1U;
+}
+#endif
 
 int main(void)
 {
@@ -83,6 +166,12 @@ int main(void)
     /* 串口屏：USART1 PA9=TX -> 屏的 RX，PA10=RX <- 屏的 TX（专用） */
     USART1_Init(SCREEN_UART_BAUD);
 
+    /* Radar: USART2 PD5=TX / PD6=RX, 115200 8N1. PD5/PD6 are free while
+       STEPPER_DEMO_ENABLE == 0. Results are printed to the TJC screen. */
+#if (RADAR_APP_ENABLE != 0)
+    Radar_AppInit();
+#endif
+
     /* MaixCAM2 视觉模块：USART3 PD8=TX / PD9=RX。
        A21(TX) -> PD9 收坐标；PD8 -> A22(RX) 发 001_OK；GND 必须共地 */
     MaixCAM_Init(MAIXCAM_BAUD);
@@ -102,9 +191,6 @@ int main(void)
     s_qr_ok        = (qr_baud != 0U) ? 1U : 0U;
     s_qr_boot_tick = Tick_Get();
     USART1_SendTxt((s_qr_ok != 0U) ? "QR OK" : "QR FAIL");
-
-    /* PA0 长按：二维码自动/手动切换 + 触发；短按仍归 K1 */
-    KEY_SetLongPressHandler(QR_KeyLongPress);
 
     /* 新 IMU：只探测模块、配置 PD10/PD11，不做校准。
        接线不稳时模块校准容易失败，甚至把 yaw 的输出坐标翻掉
@@ -145,6 +231,26 @@ int main(void)
     {
         /* IMU 姿态更新：CarPID 的 yaw 全靠这里推进 */
         IMU_Task();
+#if (IMU_DEBUG_TXT != 0)
+        {
+            static u32  imu_dbg_tick = 0U;
+            static char imu_dbg_line[96];
+
+            if (Tick_Elapsed(imu_dbg_tick) >= 500U)
+            {
+                imu_dbg_tick = Tick_Get();
+                sprintf(imu_dbg_line,
+                        "IMU rdy=%u yaw=%d rx=%lu frm=%lu eul=%lu err=%lu\r\n",
+                        (unsigned)IMU_IsReady(),
+                        (int)IMU_GetYaw(),
+                        (unsigned long)g_imu_uart_dbg.rx_bytes,
+                        (unsigned long)g_imu_uart_dbg.frames,
+                        (unsigned long)g_imu_uart_dbg.euler_frames,
+                        (unsigned long)g_imu_uart_dbg.checksum_errors);
+                USART1_SendTxt(imu_dbg_line);
+            }
+        }
+#endif
 
         /* PID 运动状态机：内部按 10ms 一次控制，这里可以每圈都调 */
         CarPID_Task();
@@ -402,6 +508,17 @@ int main(void)
             {
                 /* 二维码位：等 QR_Task 扫到后 Nav_QrReady() 放行，不启动抓取 */
             }
+#if (RAW_MID_TURN_TEST != 0)
+            else if (Nav_ActionIsRaw() != 0U)
+            {
+                if (RawMidTurn_Task(&seq, actions, action_count) != 0U)
+                {
+                    /* Raw stop heading is 0; the midpoint is nominal 90. */
+                    Nav_SetHeading(90);
+                    Nav_ActionDone();
+                }
+            }
+#endif
             else if (Grab_Task(&seq, actions, action_count) != 0U)
             {
                 Nav_ActionDone();
@@ -483,7 +600,10 @@ int main(void)
         /* MaixCAM2：把 USART3 收到的整行 "x,y" 解析出来，给 Oled_Show 显示 */
         MaixCAM_Task();
 
-        /* PA0 长按的二维码动作在 KEY_Scan() 里回调，这里不用再轮询 */
+        /* Radar: non-blocking protocol poll, call often */
+#if (RADAR_APP_ENABLE != 0)
+        Radar_AppTask();
+#endif
 
         /* 定时刷新屏幕。快到目标时（慢速区）暂停刷屏，
            别让几十毫秒的 I2C 把刹车判断拖晚 */

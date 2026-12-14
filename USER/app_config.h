@@ -25,11 +25,6 @@
    必须和 E:\MAIXCAM2代码\2-1 Color_YOLO通信.py 里的 UART_BAUD 一致 */
 #define MAIXCAM_BAUD        115200U
 
-/* 二维码模式：借用板载 K1（PA0），短按保留原来的步进/小车功能。
-   长按 1.2 秒：自动 -> 手动（命令触发）并扫一次；手动时再长按扫一次。
-   长按 3.0 秒：切回自动（连续）。
-   注意：只改模块 RAM，不掉电保存；要保存就调 QR_SaveConfig()。 */
-
 /*============================ 步进演示参数 ============================*/
 /* 只改这里；HARDWARE/STEPPER 里的函数通过下面几个 const 变量取参数 */
 #define STEPPER_DEMO_ENABLE     0       /* 0 = 用下面的 K1 动作序列；1 = 原来的 X42S 步进演示 */
@@ -112,6 +107,16 @@
 /* 1 = 只跑导航全图：到站不调用抓取/放置/扫码，也不等停站时间，直接下一站。
    用来单独验证底盘路线和转弯；机械臂/视觉不参与。测完改回 0。 */
 #define NAV_SKIP_ACTIONS        1
+
+/* 1 = 原料区测试：到原料区先转 180° 再抓，抓完转回 (A+B)/2；
+   NAV_SKIP_ACTIONS=1 时也只放行原料区动作，其它动作仍跳过。 */
+#define RAW_MID_TURN_TEST       0    /* 先关掉原料区中点实验，恢复原来的动作流程 */
+
+/* 1 = 启用雷达例程；0 = 关闭（先跑全图，不接雷达） */
+#define RADAR_APP_ENABLE        0
+
+/* 1 = 没接屏幕时，USART1 PA9 每 500ms 打印 IMU 状态；接屏幕前改 0 */
+#define IMU_DEBUG_TXT           1
 
 
 
@@ -197,6 +202,8 @@
 
 /*===================== 轮速环（每个轮子一个） =====================*/
 /* 输入：目标 mm/s 和编码器测出来的 mm/s；输出：PWM */
+/* 注意：X42S 版本不使用下面这组轮速 PID（驱动器内部闭速度环），
+   仅旧 TB6612 直流电机版本保留；当前调这些参数不会有轮速响应变化。 */
 #define CAR_PID_WHEEL_KP         0.55f
 #define CAR_PID_WHEEL_KI         1.10f
 #define CAR_PID_WHEEL_KD         0.00f
@@ -229,7 +236,7 @@
 #define CAR_PID_YAW_KI           2.00f   /* 1.5 -> 2.0：补稳态航向误差 */
 #define CAR_PID_YAW_KD           0.00f   /* 0.8 -> 0：去掉微分，避免 IMU 一抖就抽一下 */
 #define CAR_PID_YAW_I_LIMIT      50.0f    /* 限积分，防止长直线越积越大来回甩 */
-#define CAR_PID_YAW_DEADBAND     1.0f    /* 0.5 -> 1.0：1 度以内不修，减少来回抽 */
+#define CAR_PID_YAW_DEADBAND     0.6f    /* 1.0 -> 0.6：直行小偏差也修，避免一直往左偏 */
 #define CAR_PID_YAW_W_MAX        100.0f  /* 50 -> 100：最大差速加大，救轮子卡顿 */
 
 /* IMU 单次更新 yaw 跳太多（>这个角度）当成融合/数据毛刺，直接丢掉；
@@ -240,12 +247,22 @@
    300 表示从 0 加到 50mm/s 要 0.17 秒，避免车突然抽一下换方向。 */
 #define CAR_PID_YAW_ACCEL_MM_S2  450.0f  /* 300 -> 450：大误差时更快建立差速 */
 
+/* 直行航向微调（度）：正 = 往左，负 = 往右。
+   如果直行总是固定往左偏，先试 -0.3 ~ -0.5；往右偏就取正。 */
+#define CAR_PID_YAW_TRIM_DEG     0.0f
+
+/* 直行目标航向的渐变速度（度/秒）：绝对航向有偏差时不要一步拽过去，
+   让车头慢慢转回目标，避免长直线起步“偏一下”。0 = 不渐变。 */
+#define CAR_PID_YAW_TARGET_RATE_DEG_S  2.0f
+
 /* 被撞/打滑时航向误差会突然很大：先减速稳住方向，别一边高速一边抢方向 */
 #define CAR_PID_RECOVER_DEG      8.0f    /* 航向误差超过它进入恢复模式 */
 #define CAR_PID_RECOVER_MIN_K    0.35f   /* 恢复时速度最低降到巡航的这么多 */
 
 /*===================== 原地转角度环 =====================*/
 /* 输入：目标 yaw 和当前 yaw（度）；输出：左右差速 mm/s */
+/* 注意：这组转弯 PID 只在 CAR_PID_TURN_USE_ENCODER=0（陀螺仪转弯）时生效；
+   当前编码器位置模式转弯不经过 s_turn_pid。 */
 #define CAR_PID_TURN_KP          7.00f
 #define CAR_PID_TURN_KI          2.00f
 #define CAR_PID_TURN_KD          0.80f
@@ -281,15 +298,20 @@
 /* 1 = 用陀螺仪实测每次转角，自动学习弧长比例，修正下一次转弯。
        只改下一次的粗转弧长，不会转完再补转，仍然一次到位。
    0 = 不学习，只按有效半径开环转。 */
+/* 注意：学习阈值 CAR_PID_TURN_ENC_LEARN_MIN_DEG=1000，90/180 都不会触发学习，
+   当前所有转弯比例固定为上电初值，不会自动变化。 */
 #define CAR_PID_TURN_ENC_GYRO_LEARN   1
 
 /* 每次学习吃掉多少比例误差：0.3 = 每次修正 30%，收敛稳一点。 */
 #define CAR_PID_TURN_ENC_LEARN_RATE   0.30f
 
+/* 小于这个角度的转弯不参与陀螺仪学习；设 1000 = 全部关闭学习，比例固定。 */
+#define CAR_PID_TURN_ENC_LEARN_MIN_DEG  1000.0f
+
 /* 弧长比例初始值：普通转弯先多转 2%，180 大角度先少转约 2.1%；
    之后各自用陀螺仪学习，互不影响。 */
-#define CAR_PID_TURN_ENC_SCALE_INIT      1.02f
-#define CAR_PID_TURN_ENC_SCALE_BIG_INIT  0.976f
+#define CAR_PID_TURN_ENC_SCALE_INIT      1.006f
+#define CAR_PID_TURN_ENC_SCALE_BIG_INIT  0.972f
 
 /* Emm 位置模式一圈的脉冲数：电机菜单细分 = 16 时是 3200。
    菜单里细分改过，这里必须跟着改，否则转角和脉冲对不上。 */
@@ -298,11 +320,34 @@
 /* 位置模式加减速参数 0~255，越大加速越快。
    Emm 公式：每 1RPM 的加速时间 = (256-acc)*50us；
    220 -> 1.8ms/RPM，到 96RPM 约 0.17s，和原来的加速时间接近。 */
-#define CAR_PID_TURN_ENC_ACC         220U
+#define CAR_PID_TURN_ENC_ACC         230U
 
 /* 粗转到位后静置多久再读陀螺仪（ms），等机构回弹停稳。 */
 
-#define CAR_PID_TURN_ENC_SETTLE_MS   300U   /* 粗转停稳后等这么久再结束，避免余振带进下一段 */
+#define CAR_PID_TURN_ENC_SETTLE_MS   150U   /* 粗转停稳后等这么久再结束，避免余振带进下一段 */
+
+/* ===== 转弯闭环：编码器前馈 + 陀螺仪 PD 修正 ===== */
+/* 编码器位置模式先快速转大部分角度；停稳后 IMU 只修最后几度。
+   目标角 = 转弯开始 yaw + 指令角，是相对角，和上电初始朝向无关；
+   编码器比例每次上电固定、不做学习，所以重启后行为一致。
+   修正环是外环：IMU yaw 误差 -> 差速 mm/s；X42S 内部速度环是内环。 */
+#define CAR_PID_TURN_CLOSED_ENABLE       1    /* 1 = 编码器前馈 + IMU 闭环修正；0 = 只走编码器 */
+#define CAR_PID_TURN_CLOSED_MIN_DEG      5.0f    /* 小于此角度不做闭环，视觉小修正交给摄像头 */
+#define CAR_PID_TURN_CLOSED_TOL_DEG      0.25f   /* 90° 收得更紧，减少最后停位误差 */
+#define CAR_PID_TURN_CLOSED_BIAS_DEG     (-0.25f) /* 普通/90° 闭环目标少转 0.25°（比上一版多转 0.25°） */
+#define CAR_PID_TURN_CLOSED_BIAS_BIG_DEG (-0.25f) /* 单次大角度也少转 0.25° */
+#define CAR_PID_TURN_CW_EXTRA_DEG       2.0f    /* 所有顺时针转弯少转 2 度（顺时针比上一版少转 0.25°） */
+#define CAR_PID_TURN_CLOSED_MAX_ERR_DEG  12.0f   /* 30° 会放行 IMU 跳变，转弯偶发多转；收到 12°，正常编码器偏差仍能修 */
+#define CAR_PID_TURN_CLOSED_RATE_TOL_DPS 4.0f    /* 更低角速度才算停稳 */
+#define CAR_PID_TURN_CLOSED_W_MAX        60.0f   /* 修正时最大差速 mm/s */
+#define CAR_PID_TURN_CLOSED_W_MIN        10.0f   /* 克服静摩擦的最小差速 mm/s */
+#define CAR_PID_TURN_CLOSED_KP           4.00f   /* 每 1 度误差给多少 mm/s 差速 */
+#define CAR_PID_TURN_CLOSED_KI           0.30f
+#define CAR_PID_TURN_CLOSED_KD           0.50f
+#define CAR_PID_TURN_CLOSED_I_LIMIT      20.0f
+#define CAR_PID_TURN_CLOSED_MAX_MS       2000U   /* 单次修正最长时间 */
+#define CAR_PID_TURN_CLOSED_SETTLE_MS    200U    /* 停稳确认加长到 200ms */
+#define CAR_PID_TURN_CLOSED_MAX_ROUNDS   3U      /* 允许第 3 次微修 */
 
 
 
@@ -328,6 +373,8 @@
        只有站点需要换任务角度时才原地转（主要是 180 度）。
    0 = 老逻辑：每一段先转到行进方向再走。 */
 #define NAV_USE_STRAFE          0
+/* 1 = 直行用开机绝对航向修正；0 = 只保持每段起步时的车头（只用相对角度） */
+#define NAV_STRAIGHT_USE_ABS    0
 
 #define NAV_STRAFE_SPEED        500   /* 横移速度 mm/s */
 #define NAV_BACK_SPEED          500   /* 倒车速度 mm/s */
@@ -336,11 +383,19 @@
 /* 横移方向：1 = CarPID 正方向就是向右；实测反了就改 -1。 */
 #define NAV_STRAFE_SIGN         (-1)
 
-#define NAV_TURN_SPEED          400     /* 原地转弯速度 mm/s（位置模式按弧长走，末端陀螺仪复核） */
+#define NAV_TURN_SPEED          500
+#define NAV_TURN_180_TRIM_DEG   (-0.5f)  /* 180 由两个 90 组成；最后那个 90 再少 0.5° */
 
 /* 直线距离整体放大百分比：真车会打滑、实际走不到编码器算的距离，
    105 = 每段直线多走 5%。回启停区最后一段不加，免得顶墙。 */
-#define NAV_DIST_GAIN_PCT       80    /* 实测每段长约 25%（约 400mm），先压到 80；若变成短 400mm 说明不是比例误差 */
+#define NAV_DIST_GAIN_PCT       100   /* 2026-12-14 整体距离再放长，95 -> 100（栅格名义距离） */
+
+/* 分段距离微调（正值 = 多走，负值 = 少走；只影响指定的那一段） */
+/* 二维码区 -> 原料区：第二段（向车头左，现场看是向上）多走的毫米数 */
+#define NAV_QR_RAW_2ND_MM        50
+/* 粗加工区 -> 暂存区：第二段（图上）多走这么多；
+   暂存区 -> 原料区：第一段（图上，同一方向）就少走相同的量，抵消偏移。 */
+#define NAV_ROUGH_STORE_2ND_MM   50
 
 /* 起步先斜走一段（车头方向不变），然后照常走 A* 路线。
    NAV_START_DIAG_SIDE：0 = 车头左前方，1 = 车头右前方。 */
@@ -353,15 +408,23 @@
    避免带着偏差去走下一段（180 度转完接着走长直线时最明显）。
    停稳不用死等固定时间：每 100ms 采一次 yaw，变化小于 0.2° 就算停了，
    多数情况 120~240ms 就能往下走；还在滑就继续等，最多等 900ms。 */
-#define NAV_TURN_VERIFY_GAP_MS      100U   /* 每次采样间隔 */
+#define NAV_TURN_VERIFY_GAP_MS      80U   /* 每次采样间隔 */
 #define NAV_TURN_VERIFY_STILL_DEG   0.2f   /* 一次采样的 yaw 变化小于它算停稳 */
-#define NAV_TURN_VERIFY_MAX_MS      900U   /* 等停稳最多等这么久 */
-#define NAV_TURN_VERIFY_TOL_DEG     3.0f    /* 转完偏差 >2 度才补一次，只救打滑 */
+#define NAV_TURN_VERIFY_MAX_MS      400U   /* 等停稳最多等这么久 */
+#define NAV_TURN_VERIFY_TOL_DEG     5.0f    /* 转完偏差 >2 度才补一次，只救打滑 */
 #define NAV_TURN_VERIFY_MAX         6U     /* 最多补几次，防止来回蹭 */
 #define NAV_TURN_VERIFY_SPEED       50     /* 导航复核修正也放慢，避免补一次又转过头 */
+
+/* 只有大于这个角度的转弯才用陀螺仪绝对航向；
+   设 1000 = 所有转弯都编码器主导，不用陀螺仪。 */
+#define NAV_TURN_GYRO_MIN_DEG     1000.0f   /* 当前=1000：Nav 不做陀螺仪复核；转角闭环在 CarPID 内部完成 */
 /* 绝对航向一致性门限：绝对目标和按模型该转的角度差超过它，
    就认为基准不可信，先把基准重新锚定到当前车头，不硬纠。 */
 #define NAV_YAW_ANCHOR_TOL      15.0f
+
+/* 直行开始时，绝对航向和当前车头差在这个范围内就保持当前车头，
+   不猛拽方向；避免转弯小误差在长直线起步时“偏一下”。 */
+#define NAV_STRAIGHT_YAW_DEADBAND_DEG  0.5f
 
 /* 原料区抓完、第一次转向（通常是 90 度）单独补偿：
    负值 = 少转，正值 = 多转；只影响离开原料区这一次，其他转弯不变。 */
@@ -384,9 +447,12 @@
 /* 下面这两个原来的单点补偿保留为 0，由上面的通用补偿统一处理 */
 #define NAV_ZONE2_FIRST_TRIM_DEG  (0.0f)
 
-/* 启停区 2 出发、转弯后往二维码板那段直行：A* 算出来是 750mm，
-   实测车停得离板还差一截，这里单独补。按现场量到的差值调这个数。 */
-#define NAV_ZONE2_QR_EXTRA_MM      100
+/* 启停区 2 出发、斜走转弯后往二维码板那段直行：
+   启停区 1 从（40,7）到二维码（40,25）是 18 格 = 900mm；
+   启停区 2 从（40,40）到二维码（40,25）只有 15 格 = 750mm。
+   这里补 150mm，使启停区 2 这一段和启停区 1 一样都是 900mm。 */
+#define NAV_ZONE2_QR_EXTRA_MM      150     /* 750 + 150 = 900mm，与启停区 1 相同 */
+#define NAV_ZONE2_CW_EXTRA_DEG     1.0f    /* 启停区2顺时针总额 2.0全局 + 0.5基础 + 1.0专属 = 3.5° */
 
 /* 每个点位默认停多久（ms）。原料区抓取 / 粗加工区对位会等动作完成，
    完成后 Nav_ActionDone() 跳过剩余等待；其余点位只按这个时间停车。 */
@@ -413,13 +479,13 @@
 #define GRAB_STILL_MS          300U    /* 连续这么久、且期间有新的摄像头帧，没动 = 物料停稳；转盘是移动一会停一会，只能按静止物料纠正 */
 #define GRAB_STILL_FAST_MS     100U    /* 已经确认停过一次后，后续每步只要 100ms 没动就够；转盘重新转会被 4px 变化判出来 */
 #define GRAB_ALIGN_DEADBAND    3       /* 对准死区（像素）：水平和垂直偏差都 ≤3 才算对准 */
-#define GRAB_ALIGN_MM_PER_PX   0.45f   /* 1 像素约多少毫米：决定每步走多远，实车可微调 */
-#define GRAB_ALIGN_MAX_STEP_MM 100      /* 单次修正最大步长 mm */
-#define GRAB_ALIGN_MIN_STEP_MM 2       /* 单次修正最小步长 mm */
-#define GRAB_ALIGN_SPEED       220     /* 修正时的速度 mm/s（慢一点更准） */
+#define GRAB_ALIGN_MM_PER_PX   0.30f   /* 1 像素约多少毫米：决定每步走多远，实车可微调 */
+#define GRAB_ALIGN_MAX_STEP_MM 40      /* 单次修正最大步长 mm */
+#define GRAB_ALIGN_MIN_STEP_MM 1       /* 单次修正最小步长 mm */
+#define GRAB_ALIGN_SPEED       160     /* 修正时的速度 mm/s（慢一点更准） */
 #define GRAB_ALIGN_SPEED_MIN   70      /* 小步长时的速度：步子越小走得越慢，别一窜一窜 */
 #define GRAB_ALIGN_START_STILL_MS 150U  /* 对齐开始只需确认 150ms 没动，之后每步只查最新一帧 */
-#define GRAB_ALIGN_STRAFE_PCT  70      /* 横移（画面 y，偏上/偏下）步长和速度缩放：太小会慢，太大会冲过头 */
+#define GRAB_ALIGN_STRAFE_PCT  50      /* 横移（画面 y，偏上/偏下）步长和速度缩放：太小会慢，太大会冲过头 */
 #define GRAB_ALIGN_YAW_TOL_DEG 1.2f    /* 对位期间车头偏离超过它就先转回原角度 */
 #define GRAB_ALIGN_YAW_MAX_DEG 5.0f    /* 单次回正最大角度 */
 #define GRAB_ALIGN_YAW_SPEED   100     /* 回正转速 mm/s（原地转） */
@@ -447,18 +513,21 @@
 #define PLACE_TARGET_Y          229     /* 圆环对位目标 y */
 #define PLACE_TOL_PX            1       /* x/y 对准允许误差，±1 像素内算到位 */
 #define PLACE_TILT_TOL_DEG      1.2f    /* 三圆连线水平角容差，放宽避免一直转 */
-#define PLACE_MM_PER_PX         0.30f   /* 像素 -> 毫米，先保守，避免一次走过头 */
-#define PLACE_MM_PER_PX_X       0.50f   /* 水平方向（x）单独给大一点，纠正更灵敏 */
-#define PLACE_STEP_MAX_MM_X     30      /* 水平方向单次最大步长 mm */
-#define PLACE_STEP_MAX_MM       20      /* 单次平移最大步长 mm，限制过冲 */
-#define PLACE_STEP_MIN_MM       2       /* 单次平移最小步长 mm */
-#define PLACE_SPEED             100     /* 平移速度 mm/s */
-#define PLACE_SPEED_MIN         50      /* 小步时最低速度 mm/s */
-#define PLACE_TURN_GAIN         1.0f    /* 图像倾角 -> 车转角度的增益 */
-#define PLACE_TURN_MAX_DEG      10.0f   /* 单次最大转角 */
-#define PLACE_TURN_MIN_DEG      0.3f    /* 单次最小转角 */
-#define PLACE_TURN_SPEED        110     /* 原地转速度（慢点，别转过头） */
+#define PLACE_MM_PER_PX         0.15f   /* 像素 -> 毫米：再保守一点，避免一次走过头 */
+#define PLACE_MM_PER_PX_X       0.22f   /* 水平方向单独给一点，仍比 y 灵敏 */
+#define PLACE_STEP_MAX_MM_X     6       /* 水平方向单次最大步长 mm（10 -> 6，减小冲劲） */
+#define PLACE_STEP_MAX_MM       5       /* 单次平移最大步长 mm（8 -> 5） */
+#define PLACE_STEP_MIN_MM       1       /* 单次平移最小步长 mm（2 -> 1，末段更细） */
+#define PLACE_SPEED             45      /* 平移速度 mm/s（60 -> 45） */
+#define PLACE_SPEED_MIN         35      /* 小步时最低速度 mm/s（50 -> 35） */
+#define PLACE_TURN_GAIN         0.7f    /* 图像倾角 -> 车转角度的增益（1.0 -> 0.7） */
+#define PLACE_TURN_MAX_DEG      1.5f    /* 单次最大转角（3.0 -> 1.5，减小冲劲） */
+#define PLACE_TURN_MIN_DEG      0.2f    /* 单次最小转角（0.3 -> 0.2） */
+#define PLACE_TURN_SPEED        40      /* 原地转速度（60 -> 40） */
 #define PLACE_MAX_MOVES         500U    /* 连续纠正直到对准：上限只防跑飞 */
+
+/* 自学习增益上限：避免几帧噪声把步长放大。 */
+#define PLACE_GAIN_MAX          0.45f   /* 自学习增益上限（0.60 -> 0.45） */
 #define PLACE_WAIT_TIMEOUT_MS   30000U  /* 凑不齐三个圆/摄像头重启：等它恢复，别急着退出对位 */
 #define PLACE_STILL_PX          5       /* 圆坐标变化小于它算“没动”（像素） */
 #define PLACE_STILL_MS          250U    /* 连续 250ms 不动才认为停稳 */

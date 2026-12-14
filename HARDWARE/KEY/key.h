@@ -39,15 +39,8 @@ u8 KEY_Scan(u8);  		//按键扫描函数
 
 
 
-/* 长按时间阈值（按需改） */
+/* 按键时间阈值（按需改） */
 #define KEY_DEBOUNCE_MS         20U     /* 消抖时间 */
 #define KEY_SHORT_MIN_MS        30U     /* 短按最短按住时间 */
-#define KEY_LONG_PRESS_MS       1200U   /* 按住这么久算“长按”（stage 1） */
-#define KEY_VERY_LONG_PRESS_MS  3000U   /* 按住这么久算“超长按”（stage 2） */
-
-/* 长按回调。stage = 1：按住 KEY_LONG_PRESS_MS；stage = 2：按住 KEY_VERY_LONG_PRESS_MS。
-   在 KEY_Scan() 里调用，回调里不要做太久的事。 */
-typedef void (*KEY_LongPressHandler_t)(u8 stage);
-void KEY_SetLongPressHandler(KEY_LongPressHandler_t fn);
 
 #endif

@@ -56,6 +56,7 @@
 
 /*===================== 内部状态 / 数据 =====================*/
 imu_measurement_t g_imu;
+imu_uart_debug_t g_imu_uart_dbg;
 
 static u8 s_present = 0U;       /* 1 = 模块在总线上有应答 */
 static u8 s_ready   = 0U;       /* 1 = 最近一次欧拉角读取成功 */
@@ -94,7 +95,458 @@ static float to_float(const u8 *bytes)
     return value;
 }
 
+/*===================== Software UART on PD10/PD11 =====================*/
+#if (IMU_USE_UART != 0)
+
+#define IMU_UART_RX_BUF_SIZE     256U
+#define IMU_UART_RX_BUF_MASK     (IMU_UART_RX_BUF_SIZE - 1U)
+#define IMU_UART_FRAME_HEAD1     0x7EU
+#define IMU_UART_FRAME_HEAD2     0x23U
+#define IMU_UART_TIMER_CLOCK_HZ  84000000U
+/* 84MHz / 115200 = 729.17: one bit = 729 timer counts. */
+#define IMU_UART_BIT_ARR         ((u16)((IMU_UART_TIMER_CLOCK_HZ + (IMU_UART_BAUD / 2U)) / IMU_UART_BAUD))
+/* First sample at 1.25 bit times: allows a couple of microseconds of
+   EXTI entry latency without drifting into the next data bit. */
+#define IMU_UART_FIRST_ARR       ((u16)((IMU_UART_TIMER_CLOCK_HZ * 5U) / (IMU_UART_BAUD * 4U)))
+
+static volatile u8  s_uart_rx_buf[IMU_UART_RX_BUF_SIZE];
+static volatile u16 s_uart_rx_head = 0U;
+static volatile u16 s_uart_rx_tail = 0U;
+
+static volatile u8  s_uart_bit_idx = 0U;
+static volatile u8  s_uart_rx_byte = 0U;
+static volatile u8  s_uart_rx_active = 0U;
+
+static u8  s_uart_parse_state = 0U;
+static u8  s_uart_frame_len = 0U;
+static u8  s_uart_frame_func = 0U;
+static u8  s_uart_frame_buf[64];
+static u16 s_uart_frame_idx = 0U;
+
+static float s_uart_euler[3];
+static float s_uart_accel[3];
+static float s_uart_gyro[3];
+static float s_uart_mag[3];
+static u8    s_uart_new_euler = 0U;
+static u8    s_uart_alive = 0U;
+static u32   s_uart_last_euler_ms = 0U;
+static u32   s_uart_bit_cycles = 0U;
+
+static void IMU_SoftUart_DelayCycles(u32 cycles)
+{
+    u32 start = DWT->CYCCNT;
+
+    while ((u32)(DWT->CYCCNT - start) < cycles)
+    {
+    }
+}
+
+static void IMU_SoftUart_TxByte(u8 b)
+{
+    u8 i;
+    u32 primask;
+
+    primask = __get_PRIMASK();
+    __disable_irq();
+
+    GPIO_ResetBits(GPIOD, IMU_UART_TX_PIN);
+    IMU_SoftUart_DelayCycles(s_uart_bit_cycles);
+
+    for (i = 0U; i < 8U; i++)
+    {
+        if ((b & 0x01U) != 0U)
+        {
+            GPIO_SetBits(GPIOD, IMU_UART_TX_PIN);
+        }
+        else
+        {
+            GPIO_ResetBits(GPIOD, IMU_UART_TX_PIN);
+        }
+        b >>= 1;
+        IMU_SoftUart_DelayCycles(s_uart_bit_cycles);
+    }
+
+    GPIO_SetBits(GPIOD, IMU_UART_TX_PIN);
+    IMU_SoftUart_DelayCycles(s_uart_bit_cycles);
+
+    if (primask == 0U)
+    {
+        __enable_irq();
+    }
+}
+
+static void IMU_SoftUart_SendCommand(u8 func, const u8 *params, u8 param_len)
+{
+    u8 frame[8];
+    u8 len;
+    u8 cs;
+    u8 i;
+
+    if (param_len > 3U)
+    {
+        return;
+    }
+
+    len = (u8)(4U + param_len + 1U);
+    frame[0] = IMU_UART_FRAME_HEAD1;
+    frame[1] = IMU_UART_FRAME_HEAD2;
+    frame[2] = len;
+    frame[3] = func;
+
+    for (i = 0U; i < param_len; i++)
+    {
+        frame[4U + i] = params[i];
+    }
+
+    cs = 0U;
+    for (i = 0U; i < (u8)(len - 1U); i++)
+    {
+        cs = (u8)(cs + frame[i]);
+    }
+    frame[len - 1U] = cs;
+
+    for (i = 0U; i < len; i++)
+    {
+        IMU_SoftUart_TxByte(frame[i]);
+    }
+}
+
+void IMU_SoftUart_RequestEuler(void)
+{
+    u8 params[2];
+
+    params[0] = IMU_FUNC_EULER;
+    params[1] = 0x00U;
+    IMU_SoftUart_SendCommand(IMU_FUNC_REQUEST_DATA, params, 2U);
+}
+
+static void IMU_SoftUart_PushByte(u8 b)
+{
+    u16 next = (u16)((s_uart_rx_head + 1U) & IMU_UART_RX_BUF_MASK);
+
+    if (next != s_uart_rx_tail)
+    {
+        s_uart_rx_buf[s_uart_rx_head] = b;
+        s_uart_rx_head = next;
+    }
+}
+
+static void IMU_SoftUart_ParseFrame(u8 func, const u8 *data, u16 data_len)
+{
+    const float RAD2DEG = 57.2957795f;
+
+    if (func == IMU_FUNC_EULER)
+    {
+        if (data_len < 13U)
+        {
+            return;
+        }
+
+        s_uart_euler[0] = to_float(&data[0]) * RAD2DEG;
+        s_uart_euler[1] = to_float(&data[4]) * RAD2DEG;
+        s_uart_euler[2] = to_float(&data[8]) * RAD2DEG;
+        g_imu_uart_dbg.euler_frames++;
+        g_imu_uart_dbg.yaw = s_uart_euler[2];
+        s_uart_new_euler = 1U;
+        s_uart_alive = 1U;
+        s_uart_last_euler_ms = Tick_Get();
+    }
+    else if (func == IMU_FUNC_RAW_ACCEL)
+    {
+        const float accel_ratio = 16.0f / 32767.0f;
+        const float gyro_ratio = (2000.0f / 32767.0f) * (3.1415926f / 180.0f);
+        const float mag_ratio = 800.0f / 32767.0f;
+
+        if (data_len < 19U)
+        {
+            return;
+        }
+
+        s_uart_accel[0] = (float)to_int16(&data[0]) * accel_ratio;
+        s_uart_accel[1] = (float)to_int16(&data[2]) * accel_ratio;
+        s_uart_accel[2] = (float)to_int16(&data[4]) * accel_ratio;
+        s_uart_gyro[0] = (float)to_int16(&data[6]) * gyro_ratio;
+        s_uart_gyro[1] = (float)to_int16(&data[8]) * gyro_ratio;
+        s_uart_gyro[2] = (float)to_int16(&data[10]) * gyro_ratio;
+        s_uart_mag[0] = (float)to_int16(&data[12]) * mag_ratio;
+        s_uart_mag[1] = (float)to_int16(&data[14]) * mag_ratio;
+        s_uart_mag[2] = (float)to_int16(&data[16]) * mag_ratio;
+    }
+}
+
+static void IMU_SoftUart_ParseByte(u8 b)
+{
+    u16 data_len;
+    u8 cs;
+    u16 i;
+
+    switch (s_uart_parse_state)
+    {
+        case 0U:
+            if (b == IMU_UART_FRAME_HEAD1)
+            {
+                s_uart_parse_state = 1U;
+            }
+            break;
+
+        case 1U:
+            if (b == IMU_UART_FRAME_HEAD2)
+            {
+                s_uart_parse_state = 2U;
+            }
+            else
+            {
+                s_uart_parse_state = (b == IMU_UART_FRAME_HEAD1) ? 1U : 0U;
+            }
+            break;
+
+        case 2U:
+            s_uart_frame_len = b;
+            s_uart_parse_state = 3U;
+            break;
+
+        case 3U:
+            s_uart_frame_func = b;
+            s_uart_frame_idx = 0U;
+            s_uart_parse_state = 4U;
+            break;
+
+        case 4U:
+            data_len = (s_uart_frame_len >= 4U) ? (u16)(s_uart_frame_len - 4U) : 0U;
+            if ((data_len == 0U) || (data_len > sizeof(s_uart_frame_buf)))
+            {
+                s_uart_parse_state = 0U;
+                break;
+            }
+
+            s_uart_frame_buf[s_uart_frame_idx] = b;
+            s_uart_frame_idx++;
+
+            if (s_uart_frame_idx >= data_len)
+            {
+                cs = (u8)(IMU_UART_FRAME_HEAD1 + IMU_UART_FRAME_HEAD2 +
+                          s_uart_frame_len + s_uart_frame_func);
+                for (i = 0U; i < (u16)(data_len - 1U); i++)
+                {
+                    cs = (u8)(cs + s_uart_frame_buf[i]);
+                }
+
+                if (cs == s_uart_frame_buf[data_len - 1U])
+                {
+                    g_imu_uart_dbg.frames++;
+                    IMU_SoftUart_ParseFrame(s_uart_frame_func, s_uart_frame_buf, data_len);
+                }
+                else
+                {
+                    g_imu_uart_dbg.checksum_errors++;
+                }
+                s_uart_parse_state = 0U;
+            }
+            break;
+
+        default:
+            s_uart_parse_state = 0U;
+            break;
+    }
+}
+
+void IMU_SoftUart_Poll(void)
+{
+    u8 b;
+
+    while (s_uart_rx_tail != s_uart_rx_head)
+    {
+        b = s_uart_rx_buf[s_uart_rx_tail];
+        s_uart_rx_tail = (u16)((s_uart_rx_tail + 1U) & IMU_UART_RX_BUF_MASK);
+        g_imu_uart_dbg.rx_bytes++;
+        IMU_SoftUart_ParseByte(b);
+    }
+}
+
+u8 IMU_SoftUart_IsAlive(void)
+{
+    u8 alive;
+
+    if (s_uart_alive == 0U)
+    {
+        alive = 0U;
+    }
+    else
+    {
+        alive = (Tick_Elapsed(s_uart_last_euler_ms) < 500U) ? 1U : 0U;
+    }
+    g_imu_uart_dbg.alive = alive;
+    return alive;
+}
+
+u32 IMU_SoftUart_LastFrameAge(void)
+{
+    if (s_uart_alive == 0U)
+    {
+        return 0xFFFFFFFFU;
+    }
+    return Tick_Elapsed(s_uart_last_euler_ms);
+}
+
+u8 IMU_SoftUart_TakeEuler(float out[3])
+{
+    if (s_uart_new_euler == 0U)
+    {
+        return 0U;
+    }
+
+    if (out != 0)
+    {
+        out[0] = s_uart_euler[0];
+        out[1] = s_uart_euler[1];
+        out[2] = s_uart_euler[2];
+    }
+    s_uart_new_euler = 0U;
+    return 1U;
+}
+
+void IMU_SoftUart_ExtiIRQHandler(void)
+{
+    if ((EXTI->PR & EXTI_Line11) != 0U)
+    {
+        EXTI->PR = EXTI_Line11;
+
+        if (s_uart_rx_active == 0U)
+        {
+            EXTI->IMR &= ~EXTI_Line11;
+
+            s_uart_bit_idx = 0U;
+            s_uart_rx_byte = 0U;
+            s_uart_rx_active = 1U;
+
+            TIM6->SR = (u16)~TIM_SR_UIF;
+            TIM6->CNT = 0U;
+            TIM6->ARR = IMU_UART_FIRST_ARR;
+            TIM6->CR1 |= TIM_CR1_CEN;
+        }
+    }
+}
+
+void IMU_SoftUart_TimerIRQHandler(void)
+{
+    if ((TIM6->SR & TIM_SR_UIF) != 0U)
+    {
+        TIM6->SR = (u16)~TIM_SR_UIF;
+
+        if (s_uart_rx_active != 0U)
+        {
+            if (s_uart_bit_idx < 8U)
+            {
+                if ((GPIOD->IDR & IMU_UART_RX_PIN) != 0U)
+                {
+                    s_uart_rx_byte = (u8)(s_uart_rx_byte | (u8)(1U << s_uart_bit_idx));
+                }
+                s_uart_bit_idx++;
+
+                if (s_uart_bit_idx == 1U)
+                {
+                    TIM6->ARR = IMU_UART_BIT_ARR;
+                }
+            }
+            else
+            {
+                if ((GPIOD->IDR & IMU_UART_RX_PIN) != 0U)
+                {
+                    IMU_SoftUart_PushByte(s_uart_rx_byte);
+                }
+
+                TIM6->CR1 &= ~TIM_CR1_CEN;
+                s_uart_rx_active = 0U;
+
+                EXTI->PR = EXTI_Line11;
+                EXTI->IMR |= EXTI_Line11;
+            }
+        }
+    }
+}
+
+void IMU_SoftUart_Init(void)
+{
+    GPIO_InitTypeDef gpio;
+    EXTI_InitTypeDef exti;
+    NVIC_InitTypeDef nvic;
+    TIM_TimeBaseInitTypeDef time_base;
+
+    RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOD, ENABLE);
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM6, ENABLE);
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_SYSCFG, ENABLE);
+
+    /* PD10 (old SCL) = MCU TX, idle high. */
+    GPIO_StructInit(&gpio);
+    gpio.GPIO_Pin = IMU_UART_TX_PIN;
+    gpio.GPIO_Mode = GPIO_Mode_OUT;
+    gpio.GPIO_OType = GPIO_OType_PP;
+    gpio.GPIO_Speed = GPIO_Speed_50MHz;
+    gpio.GPIO_PuPd = GPIO_PuPd_UP;
+    GPIO_Init(GPIOD, &gpio);
+    GPIO_SetBits(GPIOD, IMU_UART_TX_PIN);
+
+    /* PD11 (old SDA) = MCU RX. */
+    gpio.GPIO_Pin = IMU_UART_RX_PIN;
+    gpio.GPIO_Mode = GPIO_Mode_IN;
+    gpio.GPIO_PuPd = GPIO_PuPd_UP;
+    GPIO_Init(GPIOD, &gpio);
+
+    SYSCFG_EXTILineConfig(EXTI_PortSourceGPIOD, EXTI_PinSource11);
+
+    EXTI_StructInit(&exti);
+    exti.EXTI_Line = EXTI_Line11;
+    exti.EXTI_Mode = EXTI_Mode_Interrupt;
+    exti.EXTI_Trigger = EXTI_Trigger_Falling;
+    exti.EXTI_LineCmd = ENABLE;
+    EXTI_Init(&exti);
+
+    TIM_TimeBaseStructInit(&time_base);
+    time_base.TIM_Prescaler = 0U;
+    time_base.TIM_Period = IMU_UART_BIT_ARR;
+    time_base.TIM_CounterMode = TIM_CounterMode_Up;
+    time_base.TIM_ClockDivision = TIM_CKD_DIV1;
+    TIM_TimeBaseInit(TIM6, &time_base);
+    TIM_ARRPreloadConfig(TIM6, DISABLE);
+    TIM_ClearITPendingBit(TIM6, TIM_IT_Update);
+    TIM_ITConfig(TIM6, TIM_IT_Update, ENABLE);
+    TIM_Cmd(TIM6, DISABLE);
+
+    nvic.NVIC_IRQChannel = TIM6_DAC_IRQn;
+    nvic.NVIC_IRQChannelPreemptionPriority = 1U;
+    nvic.NVIC_IRQChannelSubPriority = 1U;
+    nvic.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&nvic);
+
+    nvic.NVIC_IRQChannel = EXTI15_10_IRQn;
+    nvic.NVIC_IRQChannelPreemptionPriority = 1U;
+    nvic.NVIC_IRQChannelSubPriority = 0U;
+    nvic.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&nvic);
+
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0U;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    s_uart_bit_cycles = (SystemCoreClock + (IMU_UART_BAUD / 2U)) / IMU_UART_BAUD;
+
+    s_uart_rx_head = 0U;
+    s_uart_rx_tail = 0U;
+    s_uart_parse_state = 0U;
+    s_uart_frame_idx = 0U;
+    s_uart_rx_active = 0U;
+    s_uart_new_euler = 0U;
+    s_uart_alive = 0U;
+    s_uart_last_euler_ms = 0U;
+
+    EXTI->PR = EXTI_Line11;
+    EXTI->IMR |= EXTI_Line11;
+}
+
+#endif
+
+
 /*===================== 软件 I2C 基本时序 =====================*/
+#if (IMU_USE_UART == 0)
 static void imu_i2c_gpio_init(void)
 {
     GPIO_InitTypeDef gpio;
@@ -360,37 +812,65 @@ static u8 imu_i2c_read(u8 addr, u8 reg, u8 len, u8 *buf)
 }
 
 /*===================== 模块寄存器读写 =====================*/
+#endif
+
 int IMU_ReadBytes(u8 dev_addr, u8 reg_addr, u8 *buf, u16 len)
 {
+#if (IMU_USE_UART != 0)
+    (void)dev_addr;
+    (void)reg_addr;
+    (void)buf;
+    (void)len;
+    return -1;
+#else
     if ((buf == 0) || (len == 0U) || (len > 255U))
     {
         return -1;
     }
     return (imu_i2c_read(dev_addr, reg_addr, (u8)len, buf) == 0U) ? 0 : -1;
+#endif
 }
 
 int IMU_WriteBytes(u8 dev_addr, u8 reg_addr, const u8 *buf, u16 len)
 {
+#if (IMU_USE_UART != 0)
+    (void)dev_addr;
+    (void)reg_addr;
+    (void)buf;
+    (void)len;
+    return -1;
+#else
     if ((buf == 0) || (len == 0U) || (len > 255U))
     {
         return -1;
     }
     return (imu_i2c_write(dev_addr, reg_addr, (u8)len, buf) == 0U) ? 0 : -1;
+#endif
 }
 
+#if (IMU_USE_UART == 0)
 static int imu_read_reg(u8 reg, u8 *buf, u8 len)
 {
     return (imu_i2c_read(s_addr, reg, len, buf) == 0U) ? 0 : -1;
 }
+#endif
 
+
+#if (IMU_USE_UART == 0)
 static int imu_write_reg(u8 reg, const u8 *buf, u8 len)
 {
     return (imu_i2c_write(s_addr, reg, len, buf) == 0U) ? 0 : -1;
 }
+#endif
+
 
 /* 读版本寄存器，顺便当“模块在不在”的探测。返回 0 = 有应答 */
 static u8 imu_probe(void)
 {
+#if (IMU_USE_UART != 0)
+    IMU_SoftUart_Poll();
+    return IMU_SoftUart_IsAlive();
+#else
     u8 version[3];
 
     if (imu_read_reg(IMU_FUNC_VERSION, version, 3U) == 0)
@@ -398,11 +878,13 @@ static u8 imu_probe(void)
         return 1U;
     }
     return 0U;
+#endif
 }
 
 /* 扫一遍 7 位地址 0x08~0x77，看哪个地址有 ACK。
    只在 0x23 读失败时用一次，用来区分“线/供电问题”和“地址不对”。
    返回 1 = 找到一个设备，*found_addr 里是地址；0 = 一个都没有。 */
+#if (IMU_USE_UART == 0)
 static u8 imu_scan_bus(u8 *found_addr)
 {
     u8 addr;
@@ -429,10 +911,52 @@ static u8 imu_scan_bus(u8 *found_addr)
 
     return 0U;
 }
+#endif
+
 
 /*===================== 初始化 / 周期任务 =====================*/
 u8 IMU_Init(void)
 {
+#if (IMU_USE_UART != 0)
+
+    u8 i;
+
+    IMU_SoftUart_Init();
+
+    s_present = 0U;
+    s_ready   = 0U;
+    s_fail    = 0U;
+    s_addr    = IMU_I2C_ADDR;
+    g_imu_scan_addr = 0U;
+    memset(&g_imu, 0, sizeof(g_imu));
+
+    for (i = 0U; i < 100U; i++)
+    {
+        IMU_SoftUart_Poll();
+        if (IMU_SoftUart_IsAlive() != 0U)
+        {
+            s_present = 1U;
+            return 0U;
+        }
+        delay_ms(10U);
+    }
+
+    IMU_SoftUart_RequestEuler();
+
+    for (i = 0U; i < 50U; i++)
+    {
+        IMU_SoftUart_Poll();
+        if (IMU_SoftUart_IsAlive() != 0U)
+        {
+            s_present = 1U;
+            return 0U;
+        }
+        delay_ms(10U);
+    }
+
+    return 1U;
+
+#else
     u8 i;
 
     imu_i2c_gpio_init();
@@ -479,6 +1003,7 @@ u8 IMU_Init(void)
     }
 
     return 1U;          /* 没找到：线 / 供电 / 地址检查一下 */
+#endif
 }
 
 /*===================== 上电静止校准 + 慢漂移补偿 =====================*/
@@ -647,6 +1172,10 @@ void IMU_Task(void)
     float step_limit;
     u32   dt_ms;
 
+#if (IMU_USE_UART != 0)
+    IMU_SoftUart_Poll();
+#endif
+
     /* 上电时没探测到模块：每 500ms 再试一次，支持中途插上 */
     if (s_present == 0U)
     {
@@ -672,7 +1201,11 @@ void IMU_Task(void)
     }
     last_poll = Tick_Get();
 
+#if (IMU_USE_UART != 0)
+    if (IMU_SoftUart_TakeEuler(euler) != 0U)
+#else
     if (IMU_ReadEuler(euler) == 0)
+#endif
     {
         /* 接线不稳时模块偶尔会读回 0,0,0（或 NaN / 明显离谱的值）。
            这一帧不是有效姿态，丢掉并保持上一次的有效角度：
@@ -751,6 +1284,14 @@ void IMU_Task(void)
     }
     else
     {
+#if (IMU_USE_UART != 0)
+        /* UART auto-report can be slower than the 10ms poll; only
+           mark offline after 500ms without a valid Euler frame. */
+        if (IMU_SoftUart_LastFrameAge() >= 500U)
+        {
+            s_ready = 0U;
+        }
+#else
         if (s_fail < 255U)
         {
             s_fail++;
@@ -762,6 +1303,7 @@ void IMU_Task(void)
         {
             s_ready = 0U;
         }
+#endif
     }
 }
 
@@ -789,6 +1331,19 @@ void IMU_SetStationary(u8 stationary)
 /*===================== 各数据读取 =====================*/
 int IMU_ReadAccelerometer(float out[3])
 {
+#if (IMU_USE_UART != 0)
+    if (IMU_SoftUart_IsAlive() == 0U)
+    {
+        return -1;
+    }
+    if (out != 0)
+    {
+        out[0] = s_uart_accel[0];
+        out[1] = s_uart_accel[1];
+        out[2] = s_uart_accel[2];
+    }
+    return 0;
+#else
     u8 data[6];
 
     if (imu_read_reg(IMU_FUNC_RAW_ACCEL, data, 6U) != 0)
@@ -804,10 +1359,24 @@ int IMU_ReadAccelerometer(float out[3])
         out[2] = (float)to_int16(&data[4]) * ratio;
     }
     return 0;
+#endif
 }
 
 int IMU_ReadGyroscope(float out[3])
 {
+#if (IMU_USE_UART != 0)
+    if (IMU_SoftUart_IsAlive() == 0U)
+    {
+        return -1;
+    }
+    if (out != 0)
+    {
+        out[0] = s_uart_gyro[0];
+        out[1] = s_uart_gyro[1];
+        out[2] = s_uart_gyro[2];
+    }
+    return 0;
+#else
     u8 data[6];
 
     if (imu_read_reg(IMU_FUNC_RAW_GYRO, data, 6U) != 0)
@@ -823,10 +1392,24 @@ int IMU_ReadGyroscope(float out[3])
         out[2] = (float)to_int16(&data[4]) * ratio;
     }
     return 0;
+#endif
 }
 
 int IMU_ReadMagnetometer(float out[3])
 {
+#if (IMU_USE_UART != 0)
+    if (IMU_SoftUart_IsAlive() == 0U)
+    {
+        return -1;
+    }
+    if (out != 0)
+    {
+        out[0] = s_uart_mag[0];
+        out[1] = s_uart_mag[1];
+        out[2] = s_uart_mag[2];
+    }
+    return 0;
+#else
     u8 data[6];
 
     if (imu_read_reg(IMU_FUNC_RAW_MAG, data, 6U) != 0)
@@ -842,10 +1425,15 @@ int IMU_ReadMagnetometer(float out[3])
         out[2] = (float)to_int16(&data[4]) * ratio;
     }
     return 0;
+#endif
 }
 
 int IMU_ReadQuaternion(float out[4])
 {
+#if (IMU_USE_UART != 0)
+    (void)out;
+    return -1;
+#else
     u8 data[16];
 
     if (imu_read_reg(IMU_FUNC_QUAT, data, 16U) != 0)
@@ -861,6 +1449,7 @@ int IMU_ReadQuaternion(float out[4])
         out[3] = to_float(&data[12]);   /* z */
     }
     return 0;
+#endif
 }
 
 /* 模块存的是弧度，这里乘 57.2957795 换成度。
@@ -868,6 +1457,19 @@ int IMU_ReadQuaternion(float out[4])
    并且厂商 main.c 打印时也标的是 [deg]，所以对外统一按【度】用。 */
 int IMU_ReadEuler(float out[3])
 {
+#if (IMU_USE_UART != 0)
+    if (IMU_SoftUart_IsAlive() == 0U)
+    {
+        return -1;
+    }
+    if (out != 0)
+    {
+        out[0] = s_uart_euler[0];
+        out[1] = s_uart_euler[1];
+        out[2] = s_uart_euler[2];
+    }
+    return 0;
+#else
     u8 data[12];
 
     if (imu_read_reg(IMU_FUNC_EULER, data, 12U) != 0)
@@ -883,10 +1485,15 @@ int IMU_ReadEuler(float out[3])
         out[2] = to_float(&data[8]) * RAD2DEG;   /* yaw   */
     }
     return 0;
+#endif
 }
 
 int IMU_ReadBarometer(float out[4])
 {
+#if (IMU_USE_UART != 0)
+    (void)out;
+    return -1;
+#else
     u8 data[16];
 
     if (imu_read_reg(IMU_FUNC_BARO, data, 16U) != 0)
@@ -902,19 +1509,29 @@ int IMU_ReadBarometer(float out[4])
         out[3] = to_float(&data[12]);   /* 气压差 */
     }
     return 0;
+#endif
 }
 
 int IMU_ReadVersion(u8 out[3])
 {
+#if (IMU_USE_UART != 0)
+    (void)out;
+    return -1;
+#else
     if (out == 0)
     {
         return -1;
     }
     return imu_read_reg(IMU_FUNC_VERSION, out, 3U);
+#endif
 }
 
 int IMU_ReadAll(imu_measurement_t *out)
 {
+#if (IMU_USE_UART != 0)
+    (void)out;
+    return -1;
+#else
     if (out == 0)
     {
         return -1;
@@ -928,6 +1545,7 @@ int IMU_ReadAll(imu_measurement_t *out)
     if (IMU_ReadBarometer(out->baro) != 0)      { return -1; }
 
     return 0;
+#endif
 }
 
 /*===================== 校准（当前不调用） =====================*/
@@ -935,6 +1553,7 @@ int IMU_ReadAll(imu_measurement_t *out)
   * 模块的校准命令：往功能寄存器写 1，然后轮询同一个寄存器，
   * 读到 1 = 成功，其他非 0 值 = 模块报的失败码，一直读到 0 = 还没完成。
   */
+#if (IMU_USE_UART == 0)
 static int imu_wait_calibration(u8 reg, u32 timeout_ms)
 {
     u32 elapsed = 0U;
@@ -961,9 +1580,15 @@ static int imu_wait_calibration(u8 reg, u32 timeout_ms)
         elapsed += 100U;
     }
 }
+#endif
+
 
 int IMU_CalibrateImu(u32 timeout_ms)
 {
+#if (IMU_USE_UART != 0)
+    (void)timeout_ms;
+    return -1;
+#else
     u8 cmd = 0x01U;
 
     if (imu_write_reg(IMU_FUNC_CALIB_IMU, &cmd, 1U) != 0)
@@ -971,10 +1596,15 @@ int IMU_CalibrateImu(u32 timeout_ms)
         return -2;
     }
     return imu_wait_calibration(IMU_FUNC_CALIB_IMU, timeout_ms);
+#endif
 }
 
 int IMU_CalibrateMag(u32 timeout_ms)
 {
+#if (IMU_USE_UART != 0)
+    (void)timeout_ms;
+    return -1;
+#else
     u8 cmd = 0x01U;
 
     if (imu_write_reg(IMU_FUNC_CALIB_MAG, &cmd, 1U) != 0)
@@ -982,10 +1612,15 @@ int IMU_CalibrateMag(u32 timeout_ms)
         return -2;
     }
     return imu_wait_calibration(IMU_FUNC_CALIB_MAG, timeout_ms);
+#endif
 }
 
 int IMU_CalibrateTemp(float now_temperature)
 {
+#if (IMU_USE_UART != 0)
+    (void)now_temperature;
+    return -1;
+#else
     int16_t raw;
     u8 data[2];
 
@@ -1003,4 +1638,5 @@ int IMU_CalibrateTemp(float now_temperature)
         return -2;
     }
     return imu_wait_calibration(IMU_FUNC_CALIB_TEMP, 2000U);
+#endif
 }

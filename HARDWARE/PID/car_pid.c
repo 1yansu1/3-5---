@@ -14,24 +14,28 @@
 //
 // 用法、yaw 正方向、调参入口全在 car_pid.h 的文件头里，这里只说实现。
 //
-// 一次控制周期（10ms）做四件事：
-//   1) CarPID_ReadWheels()  读四个编码器：算每个轮子当前 mm/s，算平均里程
-//   2) 外环              距离 PID（mm -> mm/s）或者角度 PID（度 -> 差速 mm/s）
-//   3) 航向环            直行时用 IMU yaw 把车头拉回起始方向
-//   4) CarPID_Output()   把前进速度 + 差速拆成四个轮子的目标 mm/s，
-//                        每个轮子再跑一个速度 PID，输出 PWM
+// 一次控制周期（10ms）：
+//   1) CarPID_ReadWheels()  读 X42S 编码器，算每个轮子 mm/s 和平均里程
+//   2) 外环                距离 PID（mm -> mm/s）；直行时航向 PID（度 -> 差速 mm/s）
+//   3) CarPID_Output()     前向速度 + 差速 -> Mecanum_Mix -> 四个轮子目标 mm/s
+//   4) 驱动层              X42S 内部用自己的电机编码器做速度/位置闭环
 //
-// 【为什么轮子还要单独一个速度 PID】
-//   距离环和航向环给出的只是"四个轮子应该各转多快"，但每个电机的摩擦、
-//   减速箱阻力、轮子和地面的接触都不一样。同一个 PWM 实测左右能差 11%，
-//   不闭环的话，外环算得再准，四个轮子还是各走各的。
-//   轮速环让每个轮子自己盯住目标转速，外环才真的说了算。
+// 【分层关系】
+//   任务层 nav_route.c：A* 路径 + 站点动作状态机，只发目标距离/航向/转角，不是 PID。
+//   底盘层 car_pid.c ：距离环 s_dist_pid + 直行航向环 s_yaw_pid（+ 横向偏差补偿）。
+//   驱动层 X42S     ：速度模式内部速度闭环；位置模式内部位置闭环（转弯用）。
 //
-// 【单位】
-//   对外：距离 mm，角度 度，速度 mm/s
-//   轮速环：输入 mm/s，输出 PWM
-//   航向/角度环：输入 度，输出 左右差速 mm/s
-//   单位在每一层之间都写清楚，避免"这个数到底是 PWM 还是 mm/s"的糊涂账。
+// 【s_wheel_pid 是死代码】
+//   下面仍保留 s_wheel_pid[4] 和 CAR_PID_WHEEL_*，那是以前 TB6612 直流电机版本的
+//   软件轮速环。现在 X42S 驱动器自己闭速度环，CarPID_Output() 直接把目标 mm/s
+//   发给驱动器，CPU 不再跑轮速 PID——调 CAR_PID_WHEEL_* 不会有效果。
+//
+// 【转弯：编码器前馈 + IMU 闭环修正】
+//   编码器位置模式先快速转大部分角度；停稳后 s_turn_closed_pid 用 IMU yaw
+//   修正最后几度（目标 = 转弯开始 yaw + 指令角，是相对角，重启不受影响）。
+//   大角度才修，视觉小角度仍靠摄像头下一轮迭代；s_turn_pid 只用于纯陀螺仪转弯。
+//
+// 单位约定：距离 mm，角度 度，速度 mm/s。
 //////////////////////////////////////////////////////////////////////////////////
 
 #define CAR_MODE_NONE   0U
@@ -90,6 +94,7 @@ static u8    s_turn_settle    = 0U;   /* 0=正常，1=刹住等稳定，2=修正残留 */
 static u32   s_turn_settle_ms = 0U;   /* 开始刹住的时刻 */
 static float s_turn_cmd      = 0.0f;  /* 上一次输出的转弯差速，做加速斜坡用 */
 static float s_yaw_cmd       = 0.0f;  /* 上一次直行航向差速，做斜坡用 */
+static float s_yaw_target_ramp = 0.0f;  /* 航向目标渐变值 */
 
 /* 转弯融合：轮编码器算出来的转角 */
 static float s_turn_wheel_base_mm = 0.0f;   /* 转弯开始时的轮子里程基准 */
@@ -134,10 +139,18 @@ static u32   s_last_ctrl_ms  = 0U;          /* 上一次控制周期时刻 */
 static u32   s_elapsed_ms    = 0U;          /* 本次动作已经跑了多久 */
 
 /* PID 实例 */
-static PID_t s_wheel_pid[MOTOR_COUNT];      /* 四个轮子的速度环 */
-static PID_t s_dist_pid;                    /* 距离外环 */
-static PID_t s_yaw_pid;                     /* 直行航向环 */
-static PID_t s_turn_pid;                    /* 原地转角度环 */
+static PID_t s_wheel_pid[MOTOR_COUNT];      /* 旧 TB6612 轮速环，X42S 版本未使用（死代码） */
+static PID_t s_dist_pid;                    /* 距离外环：剩余距离 -> 前向 mm/s（直行） */
+static PID_t s_yaw_pid;                     /* 直行航向环：yaw 误差 -> 差速 mm/s */
+static PID_t s_turn_pid;                    /* 陀螺仪转弯环；编码器位置模式不走这里 */
+#if ((CAR_PID_TURN_USE_ENCODER != 0) && (CAR_PID_TURN_CLOSED_ENABLE != 0))
+static PID_t s_turn_closed_pid;             /* 编码器转弯后的 IMU 角度修正环 */
+static u8    s_turn_closed_rounds = 0U;
+static u32   s_turn_closed_start_ms = 0U;
+static u32   s_turn_closed_wait_ms = 0U;
+static float s_turn_closed_last_yaw = 0.0f;
+static float s_turn_closed_rate = 0.0f;
+#endif
 
 /*===================== 小工具 =====================*/
 static float CarPID_AbsF(float v)
@@ -316,8 +329,8 @@ static void CarPID_Output(float vx_mms, float vy_mms, float w_ccw_mms, float dt)
 
     Mecanum_Mix(vx, vy, w_cw, mix);
 
-    /* 闭环步进电机自带速度环，这里直接把四个轮子的目标速度发下去；
-       原来那层轮速 PI 不再需要。参数仍留在 car_pid.h 备查。 */
+    /* X42S 是闭环步进，驱动器内部自己用电机编码器做速度环；
+       CPU 不再跑轮速 PID，直接把四个轮子的目标 mm/s 发给驱动器。 */
     WheelX_SetSpeedAll(mix);
 }
 
@@ -386,6 +399,11 @@ static u8 CarPID_StartCommon(u8 mode)
     s_turn_min_err_use   = CAR_PID_TURN_MIN_ERR_DEG;
 #if (CAR_PID_TURN_USE_ENCODER != 0)
     s_turn_enc_phase   = 0U;
+#if ((CAR_PID_TURN_USE_ENCODER != 0) && (CAR_PID_TURN_CLOSED_ENABLE != 0))
+    s_turn_closed_rounds = 0U;
+    s_turn_closed_rate   = 0.0f;
+    PID_Reset(&s_turn_closed_pid);
+#endif
 #endif
     s_yaw_start   = s_yaw_cont;
 
@@ -408,6 +426,7 @@ static u8 CarPID_StartCommon(u8 mode)
     }
 
     s_yaw_target  = s_yaw_start;
+    s_yaw_target_ramp = s_yaw_cont;
     s_prev_yaw    = s_yaw_cont;
     s_start_ms    = Tick_Get();
     s_last_ctrl_ms = s_start_ms;
@@ -526,7 +545,7 @@ static void CarPID_ControlDistance(float dt)
             {
                 v_path *= 1.0f / CAR_PID_DIAG_SCALE;   /* 斜走时四轮平均只是 vx 分量 */
             }
-            s_cross_mm += v_path * (s_yaw_cont - s_yaw_target) * 0.0174533f * dt;
+            s_cross_mm += v_path * (s_yaw_cont - s_yaw_target_ramp) * 0.0174533f * dt;
 
             /* 兜个底：被挡住 / 编码器抽风时别让这个数无限涨 */
             if (s_cross_mm > 400.0f)  { s_cross_mm = 400.0f; }
@@ -546,7 +565,29 @@ static void CarPID_ControlDistance(float dt)
             /* 横移时 vx = 0，上面的横向偏移估计不适用，只靠航向环保持车头 */
             cross_corr = 0.0f;
         }
-        yaw_cmd = s_yaw_target - cross_corr;
+        if (CAR_PID_YAW_TARGET_RATE_DEG_S > 0.0f)
+        {
+            float tstep = CAR_PID_YAW_TARGET_RATE_DEG_S * dt;
+
+            if (s_yaw_target_ramp < (s_yaw_target - tstep))
+            {
+                s_yaw_target_ramp += tstep;
+            }
+            else if (s_yaw_target_ramp > (s_yaw_target + tstep))
+            {
+                s_yaw_target_ramp -= tstep;
+            }
+            else
+            {
+                s_yaw_target_ramp = s_yaw_target;
+            }
+        }
+        else
+        {
+            s_yaw_target_ramp = s_yaw_target;
+        }
+
+        yaw_cmd = s_yaw_target_ramp - cross_corr + CAR_PID_YAW_TRIM_DEG;
 
         w_ccw = PID_Update(&s_yaw_pid, yaw_cmd, s_yaw_cont, dt);
 
@@ -681,6 +722,8 @@ static void CarPID_TurnEncoderMove(float deg, float speed)
         return;
     }
 
+    /* 固定比例：|deg| < 135 用 s_turn_enc_scale（上电 1.006），
+       >=135 用 s_turn_enc_scale_big（上电 0.972）；无陀螺仪反馈。 */
     arc = ((deg > 0.0f) ? deg : -deg) * 0.01745329252f
         * CAR_PID_TURN_WHEEL_EFF_MM;
 #if (CAR_PID_TURN_ENC_GYRO_LEARN != 0)
@@ -710,9 +753,19 @@ static void CarPID_TurnEncoderMove(float deg, float speed)
     WheelX_MoveRelativeMM(mm, speed, (u8)CAR_PID_TURN_ENC_ACC);
 }
 
-/* 位置模式转角：粗转到位 -> 停稳 -> 直接完成，不做任何末端修正。 */
+/* 位置模式转角：编码器前馈转到位 -> 停稳 -> IMU 角度闭环修正 -> 完成。
+   编码器负责快速转大部分角度；IMU 只修最后几度，保证每次车体角度一致。
+   目标角 s_turn_target_abs = 转弯开始 yaw + 指令角，是相对角，
+   所以每次上电/重启都不会受初始朝向影响。 */
 static void CarPID_ControlTurnEncoder(float dt, float dt_rate)
 {
+#if (CAR_PID_TURN_CLOSED_ENABLE != 0)
+    float err;
+    float yaw_now;
+    float rate;
+    float w;
+#endif
+
     (void)dt;
     (void)dt_rate;
 
@@ -720,6 +773,11 @@ static void CarPID_ControlTurnEncoder(float dt, float dt_rate)
     {
         CarPID_Finish(CARPID_ERROR);
         return;
+    }
+
+    if (dt_rate < 0.001f)
+    {
+        dt_rate = 0.001f;
     }
 
     if (s_turn_enc_phase == 1U)
@@ -734,44 +792,132 @@ static void CarPID_ControlTurnEncoder(float dt, float dt_rate)
         return;
     }
 
-    if (s_turn_enc_phase != 2U)
+    if (s_turn_enc_phase == 2U)
     {
-        return;
-    }
-
-    /* 停稳后再结束，避免车体余振带进下一段直线 */
-    if (Tick_Elapsed(s_turn_enc_wait_ms) < CAR_PID_TURN_ENC_SETTLE_MS)
-    {
-        return;
-    }
-
-#if (CAR_PID_TURN_ENC_GYRO_LEARN != 0)
-    /* 用陀螺仪实测本次实际转过的角度，学习弧长比例，供下一次转弯用。
-       这里只测量、不改动作，所以仍然是一次转到位。 */
-    {
-        float actual = s_yaw_cont - s_turn_enc_yaw0;
-        float cmd    = s_turn_enc_cmd_deg;
-        float ratio;
-
-        if ((WheelX_PosMoveTimedOut() == 0U) &&
-            (CarPID_AbsF(cmd) > 135.0f) &&
-            (CarPID_AbsF(actual) > (0.70f * CarPID_AbsF(cmd))) &&
-            (CarPID_AbsF(actual) < (1.30f * CarPID_AbsF(cmd))) &&
-            ((actual * cmd) > 0.0f))
+        if (Tick_Elapsed(s_turn_enc_wait_ms) < CAR_PID_TURN_ENC_SETTLE_MS)
         {
-            ratio = cmd / actual;
-
-            s_turn_enc_scale_big *= (1.0f + CAR_PID_TURN_ENC_LEARN_RATE * (ratio - 1.0f));
-            if (s_turn_enc_scale_big < 0.90f) { s_turn_enc_scale_big = 0.90f; }
-            if (s_turn_enc_scale_big > 1.15f) { s_turn_enc_scale_big = 1.15f; }
+            return;
         }
 
-        s_turn_err_final = cmd - actual;   /* 正 = 少转，负 = 多转 */
+#if (CAR_PID_TURN_CLOSED_ENABLE != 0)
+        /* 大角度才做闭环修正；视觉对位的小角度由摄像头下一轮迭代 */
+        if ((CarPID_AbsF(s_turn_enc_cmd_deg) >= CAR_PID_TURN_CLOSED_MIN_DEG) &&
+            (s_turn_closed_rounds < CAR_PID_TURN_CLOSED_MAX_ROUNDS))
+        {
+            /* 不折返到 ±180：yaw 是连续量，180 度转弯要保持原转向；
+               折返会在 180 度边界选错方向。 */
+            err = s_turn_target_abs - s_yaw_cont;
+
+            if ((CarPID_AbsF(err) > CAR_PID_TURN_CLOSED_TOL_DEG) &&
+                (CarPID_AbsF(err) <= CAR_PID_TURN_CLOSED_MAX_ERR_DEG))
+            {
+                s_turn_closed_rounds++;
+                s_turn_closed_start_ms = Tick_Get();
+                s_turn_closed_last_yaw = s_yaw_cont;
+                s_turn_closed_rate     = 0.0f;
+
+                PID_Reset(&s_turn_closed_pid);
+
+                s_turn_cmd       = 0.0f;
+                s_turn_enc_phase = 3U;
+                return;
+            }
+        }
+#endif
+
+        /* 不需要闭环或已经在容差内：记录显示误差并完成 */
+        s_turn_err_final = s_turn_enc_cmd_deg - (s_yaw_cont - s_turn_enc_yaw0);
+        CarPID_Finish(CARPID_DONE);
+        return;
+    }
+
+#if (CAR_PID_TURN_CLOSED_ENABLE != 0)
+    if (s_turn_enc_phase == 3U)
+    {
+        /* 超时保护：修正太久就结束，误差留给下一段直行航向环 */
+        if (Tick_Elapsed(s_turn_closed_start_ms) >= CAR_PID_TURN_CLOSED_MAX_MS)
+        {
+            s_turn_cmd = 0.0f;
+            WheelX_StopAll();
+            s_turn_closed_wait_ms = Tick_Get();
+            s_turn_enc_phase = 4U;
+            return;
+        }
+
+        yaw_now = s_yaw_cont;
+        err = s_turn_target_abs - yaw_now;
+
+        /* IMU jump / gross error: abandon the trim, keep the encoder result. */
+        if (CarPID_AbsF(err) > CAR_PID_TURN_CLOSED_MAX_ERR_DEG)
+        {
+            s_turn_cmd = 0.0f;
+            WheelX_StopAll();
+            s_turn_closed_wait_ms = Tick_Get();
+            s_turn_enc_phase = 4U;
+            return;
+        }
+
+        rate = (yaw_now - s_turn_closed_last_yaw) / dt_rate;
+        s_turn_closed_last_yaw = yaw_now;
+        s_turn_closed_rate += CAR_PID_SPEED_LPF * (rate - s_turn_closed_rate);
+
+        /* 到位且基本停稳：刹车，进入停稳确认 */
+        if ((CarPID_AbsF(err) <= CAR_PID_TURN_CLOSED_TOL_DEG) &&
+            (CarPID_AbsF(s_turn_closed_rate) <= CAR_PID_TURN_CLOSED_RATE_TOL_DPS))
+        {
+            s_turn_cmd = 0.0f;
+            WheelX_StopAll();
+            s_turn_closed_wait_ms = Tick_Get();
+            s_turn_enc_phase = 4U;
+            return;
+        }
+
+        w = PID_Update(&s_turn_closed_pid, s_turn_target_abs, yaw_now, dt);
+
+        /* 离目标还远但 PID 输出太小时，给最小速度克服静摩擦 */
+        if ((CarPID_AbsF(err) > CAR_PID_TURN_CLOSED_TOL_DEG) &&
+            (CarPID_AbsF(w) < CAR_PID_TURN_CLOSED_W_MIN))
+        {
+            w = (err > 0.0f) ? CAR_PID_TURN_CLOSED_W_MIN
+                             : -CAR_PID_TURN_CLOSED_W_MIN;
+        }
+
+        if (w > CAR_PID_TURN_CLOSED_W_MAX)  { w = CAR_PID_TURN_CLOSED_W_MAX; }
+        if (w < -CAR_PID_TURN_CLOSED_W_MAX) { w = -CAR_PID_TURN_CLOSED_W_MAX; }
+
+        s_turn_cmd = w;
+        CarPID_Output(0.0f, 0.0f, w, dt);
+        return;
+    }
+
+    if (s_turn_enc_phase == 4U)
+    {
+        if (Tick_Elapsed(s_turn_closed_wait_ms) < CAR_PID_TURN_CLOSED_SETTLE_MS)
+        {
+            return;
+        }
+
+        err = s_turn_target_abs - s_yaw_cont;
+
+        /* 停稳后还在容差外：允许有限次再修一次 */
+        if ((CarPID_AbsF(err) > CAR_PID_TURN_CLOSED_TOL_DEG) &&
+            (CarPID_AbsF(err) <= CAR_PID_TURN_CLOSED_MAX_ERR_DEG) &&
+            (s_turn_closed_rounds < CAR_PID_TURN_CLOSED_MAX_ROUNDS))
+        {
+            s_turn_enc_phase = 2U;
+            s_turn_enc_wait_ms = Tick_Get();
+            return;
+        }
+
+        s_turn_err_final = s_turn_enc_cmd_deg - (s_yaw_cont - s_turn_enc_yaw0);
+        CarPID_Finish(CARPID_DONE);
+        return;
     }
 #endif
 
-    CarPID_Finish(CARPID_DONE);
+    return;
 }
+
 #endif
 
 
@@ -790,6 +936,8 @@ static void CarPID_ControlTurn(float dt, float dt_rate)
     float yaw_now;
 
 #if (CAR_PID_TURN_USE_ENCODER != 0)
+    /* 编码器位置模式：路线转弯、视觉小角度修正都走这里，提前 return；
+       下面的陀螺仪 s_turn_pid 逻辑不会执行。 */
     if (s_turn_enc_phase != 0U)
     {
         CarPID_ControlTurnEncoder(dt, dt_rate);
@@ -937,6 +1085,8 @@ void CarPID_Init(void)
 
     for (i = 0U; i < (u8)MOTOR_COUNT; i++)
     {
+        /* 兼容旧代码：只初始化，不参与控制；X42S 驱动器内部已有速度环。
+           调 CAR_PID_WHEEL_* 不会改变轮速响应。 */
         PID_Init(&s_wheel_pid[i],
                  CAR_PID_WHEEL_KP, CAR_PID_WHEEL_KI, CAR_PID_WHEEL_KD,
                  -(float)MOTOR_SPEED_MAX, (float)MOTOR_SPEED_MAX);
@@ -961,10 +1111,20 @@ void CarPID_Init(void)
     PID_SetDeadband(&s_yaw_pid, CAR_PID_YAW_DEADBAND);
 
     /* 角度环的输出上限每次启动时按 speed 参数重设 */
+    /* s_turn_pid 仅 CAR_PID_TURN_USE_ENCODER=0 的陀螺仪转弯使用；
+       当前编码器位置模式在 CarPID_ControlTurn() 里提前 return，不会执行到这里。 */
     PID_Init(&s_turn_pid,
              CAR_PID_TURN_KP, CAR_PID_TURN_KI, CAR_PID_TURN_KD,
              -(float)MOTOR_SPEED_MAX, (float)MOTOR_SPEED_MAX);
     PID_SetIntegralLimit(&s_turn_pid, CAR_PID_TURN_I_LIMIT);
+
+#if ((CAR_PID_TURN_USE_ENCODER != 0) && (CAR_PID_TURN_CLOSED_ENABLE != 0))
+    PID_Init(&s_turn_closed_pid,
+             CAR_PID_TURN_CLOSED_KP, CAR_PID_TURN_CLOSED_KI, CAR_PID_TURN_CLOSED_KD,
+             -CAR_PID_TURN_CLOSED_W_MAX, CAR_PID_TURN_CLOSED_W_MAX);
+    PID_SetIntegralLimit(&s_turn_closed_pid, CAR_PID_TURN_CLOSED_I_LIMIT);
+    PID_SetDeadband(&s_turn_closed_pid, CAR_PID_TURN_CLOSED_TOL_DEG);
+#endif
 
     s_state        = CARPID_IDLE;
     s_mode         = CAR_MODE_NONE;
@@ -1289,9 +1449,38 @@ u8 CarPID_TurnAngleExtra(float yaw_deg, s16 speed, float extra_more_deg)
     }
 
 #else
-    /* 位置模式转弯：指令多少度就转多少度，不做任何角度补偿 */
+    /* 位置模式转弯：编码器前馈按指令角走；IMU 闭环目标加一点偏置，
+       补偿停稳后回弹/IMU 提前判到位导致的偏少。 */
     s_turn_trim_deg = 0.0f;
+#if (CAR_PID_TURN_CLOSED_ENABLE != 0)
+    if (CarPID_AbsF(yaw_deg) >= CAR_PID_TURN_CLOSED_MIN_DEG)
+    {
+        if (CarPID_AbsF(yaw_deg) > 135.0f)
+        {
+            s_turn_trim_deg = (yaw_deg > 0.0f) ? CAR_PID_TURN_CLOSED_BIAS_BIG_DEG
+                                               : -CAR_PID_TURN_CLOSED_BIAS_BIG_DEG;
+        }
+        else
+        {
+            s_turn_trim_deg = (yaw_deg > 0.0f) ? CAR_PID_TURN_CLOSED_BIAS_DEG
+                                               : -CAR_PID_TURN_CLOSED_BIAS_DEG;
+        }
+    }
+
+    /* 顺时针（yaw_deg < 0）统一少转 2 度；逆时针不动。 */
+    if (yaw_deg < 0.0f)
+    {
+        s_turn_trim_deg += CAR_PID_TURN_CW_EXTRA_DEG;
+    }
+
+    /* Nav 传进来的单次额外修正：正值多转，负值少转。 */
+    if (extra_more_deg != 0.0f)
+    {
+        s_turn_trim_deg += (yaw_deg > 0.0f) ? extra_more_deg : (-extra_more_deg);
+    }
+#else
     (void)extra_more_deg;
+#endif
 #endif
 
     s_turn_target_abs    = s_yaw_start + yaw_deg + s_turn_trim_deg;
@@ -1308,10 +1497,9 @@ u8 CarPID_TurnAngleExtra(float yaw_deg, s16 speed, float extra_more_deg)
     PID_SetOutputLimit(&s_turn_pid, -s_cruise, s_cruise);
 
 #if (CAR_PID_TURN_USE_ENCODER != 0)
-#if (CAR_PID_TURN_ENC_GYRO_LEARN != 0)
+    /* 闭环修正和 OLED 误差显示都要用这两个量，不能只在学习开关打开时才赋值 */
     s_turn_enc_yaw0    = s_yaw_start;
     s_turn_enc_cmd_deg = yaw_deg;
-#endif
     s_turn_enc_phase = 1U;
     CarPID_TurnEncoderMove(yaw_deg, (float)speed);
 #endif
@@ -1327,6 +1515,9 @@ u8 CarPID_TurnAngle(float yaw_deg, s16 speed)
 
 /* 精细原地转：把到位容差收紧，1~2 度的小修正才真的会转。
    普通导航转弯还是走 CarPID_TurnAngle，参数不变。 */
+/* 注意：CAR_PID_TURN_USE_ENCODER=1 时，TurnAngleFine 最终仍走
+   CarPID_TurnEncoderMove（固定比例位置模式）；s_turn_tol_use 等容差
+   只对陀螺仪转弯模式有效，视觉对位靠摄像头多轮迭代收敛。 */
 u8 CarPID_TurnAngleFine(float yaw_deg, s16 speed)
 {
     u8 ok;

@@ -340,7 +340,7 @@
               <MiscControls></MiscControls>
               <Define>STM32F40_41xxx,USE_STDPERIPH_DRIVER</Define>
               <Undefine></Undefine>
-              <IncludePath>..\CORE;..\SYSTEM\delay;..\SYSTEM\sys;..\SYSTEM\usart;..\SYSTEM\tick;..\USER;..\HARDWARE\LED;..\HARDWARE\SERVO;..\HARDWARE\KEY;..\HARDWARE\STEPPER;..\HARDWARE\OLED;..\HARDWARE\PWM;..\HARDWARE\MECANUM;..\HARDWARE\PID;..\HARDWARE\ENCODER;..\HARDWARE\USART;..\HARDWARE\IMU;..\HARDWARE\NAV;..\FWLIB\inc</IncludePath>
+              <IncludePath>..\CORE;..\SYSTEM\delay;..\SYSTEM\sys;..\SYSTEM\usart;..\SYSTEM\tick;..\USER;..\HARDWARE\LED;..\HARDWARE\SERVO;..\HARDWARE\KEY;..\HARDWARE\STEPPER;..\HARDWARE\OLED;..\HARDWARE\PWM;..\HARDWARE\MECANUM;..\HARDWARE\PID;..\HARDWARE\ENCODER;..\HARDWARE\USART;..\HARDWARE\IMU;..\HARDWARE\NAV;..\HARDWARE\RADAR;..\FWLIB\inc</IncludePath>
             </VariousControls>
           </Cads>
           <Aads>
@@ -558,6 +558,31 @@
               <FileName>stepper_demo.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\HARDWARE\STEPPER\stepper_demo.c</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
+          <GroupName>RADAR</GroupName>
+          <Files>
+            <File>
+              <FileName>link_protocol.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\HARDWARE\RADAR\link_protocol.c</FilePath>
+            </File>
+            <File>
+              <FileName>radar_client.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\HARDWARE\RADAR\radar_client.c</FilePath>
+            </File>
+            <File>
+              <FileName>radar_uart_port.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\HARDWARE\RADAR\radar_uart_port.c</FilePath>
+            </File>
+            <File>
+              <FileName>radar_app.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\HARDWARE\RADAR\radar_app.c</FilePath>
             </File>
           </Files>
         </Group>

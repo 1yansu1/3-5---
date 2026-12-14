@@ -32,8 +32,10 @@ u8   Nav_IsRunning(void);   /* 1 = 正在跑路线 */
 /* 原料区抓取：main 用这两个接口配合 Nav_Task  --  --  --  --  -- */
 u8   Nav_ActionBusy(void);  /* 1 = 正在等抓取动作完成 */
 u8   Nav_ActionIsPlace(void); /* 1 = 当前在等粗加工区的三圆视觉对位 */
-u8   Nav_ActionIsQr(void);    /* 1 = 当前在等二维码扫描，不启动抓取 */
+u8   Nav_ActionIsQr(void);
+u8   Nav_ActionIsRaw(void);   /* 1 = 当前在原料区等待抓取 */    /* 1 = 当前在等二维码扫描，不启动抓取 */
 u8   Nav_ActionIsStore(void); /* 1 = 当前是暂存区放置（只放不收） */
+void Nav_SetHeading(s16 heading); /* 外部动作改变车头后同步 Nav 的 heading */
 void Nav_ActionDone(void);  /* 抓取完成，通知导航继续走 */
 void Nav_QrReady(void);     /* 已收到二维码：二维码位立刻放行 */
 

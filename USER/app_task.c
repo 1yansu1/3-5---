@@ -647,10 +647,6 @@ void Oled_Show(u8 force)
 }
 
 /*============================ 二维码任务 ============================*/
-static u8  s_qr_trig_wait = 0U;     /* 1 = 等模式写完后补发触发命令 */
-static u32 s_qr_trig_tick = 0U;
-static u8  s_qr_led_on    = 0U;     /* 1 = 长按提示灯还亮着 */
-static u32 s_qr_led_tick  = 0U;
 u8  s_qr_ok        = 0U;     /* 1 = 上电能和模块通讯 */
 static u8  s_qr_boot_done = 0U;     /* 1 = 开机提示已经补发过 */
 static u8  s_qr_manual_done = 0U;  /* 1 = 已识别到二维码并切到手动模式 */
@@ -781,19 +777,6 @@ void QR_Task(void)
         s_qr_boot_done = 1U;
     }
 
-    /* 长按后 LED2 亮 120ms，先不管二维码模块有没有接，按键一定有反应 */
-    if ((s_qr_led_on != 0U) && (Tick_Elapsed(s_qr_led_tick) >= 120U))
-    {
-        LED2 = 1;
-        s_qr_led_on = 0U;
-    }
-
-    if ((s_qr_trig_wait != 0U) && (Tick_Elapsed(s_qr_trig_tick) >= 50U))
-    {
-        QR_TriggerOnce();
-        s_qr_trig_wait = 0U;
-    }
-
     if (QR_GetLine(line, (int)sizeof(line)) > 0)
     {
         QR_ParseGroups(line);       /* 拆出 4 组任务码，抓取时发给摄像头 */
@@ -816,67 +799,6 @@ void QR_Task(void)
         Nav_QrReady();              /* 扫到二维码立刻结束二维码位停站 */
     }
 }
-
-/*============================ 二维码长按 ============================*/
-/* PA0（K1）短按还是原来的步进/小车功能；长按走这里：
-   按住 1.2s：自动 -> 手动（命令触发）并扫一次；手动时再长按扫一次。
-   按住 3.0s：切回自动（连续）。
-   模式只写 RAM，掉电不保存；要保存就调 QR_SaveConfig()。 */
-void QR_KeyLongPress(u8 stage)
-{
-    static u8 manual = 0U;      /* 0 = 自动，1 = 手动 */
-    const char *msg;
-
-    /* 不管模块有没有接，先给一个看得见的反馈 */
-    s_qr_boot_done = 1U;            /* 手动提示优先，别被开机提示盖掉 */
-    LED2 = 0;
-    s_qr_led_on   = 1U;
-    s_qr_led_tick = Tick_Get();
-
-    if (stage == 2U)
-    {
-        msg = "AUTO";
-    }
-    else if (manual == 0U)
-    {
-        msg = "MANUAL";
-    }
-    else
-    {
-        msg = "SCAN";
-    }
-
-    /* OLED 第 4 行也显示，没串口屏也能看到按键反馈 */
-    s_qr_oled_active = 1U;
-    s_qr_oled_tick   = Tick_Get();
-    QR_OledShow(msg);
-
-    if (stage == 1U)
-    {
-        if (manual == 0U)
-        {
-            QR_SetMode(QR_MODE_COMMAND);        /* 自动 -> 手动 */
-            manual         = 1U;
-            s_qr_trig_wait = 1U;
-            s_qr_trig_tick = Tick_Get();
-            USART1_SendTxt("MANUAL");
-        }
-        else
-        {
-            QR_TriggerOnce();                   /* 手动模式扫一次 */
-            USART1_SendTxt("SCAN");
-        }
-    }
-    else if (stage == 2U)
-    {
-        QR_SetMode(QR_MODE_AUTO);               /* 长按 3s 回自动 */
-        s_qr_manual_done = 0U;
-        manual         = 0U;
-        s_qr_trig_wait = 0U;
-        USART1_SendTxt("AUTO");
-    }
-}
-
 
 /*============================ 动作表执行 ============================*/
 /* actions[] 在 main() 里，格式 { 动作类型, 数值 }：
@@ -2427,39 +2349,39 @@ SeqAction_t actions[] =
     { ACT_SERVO3,   0.0f },    /* 第 6 条：3 号舵机 -> 0°（跟随第 5 条自动执行） */
     { ACT_STEPPER1, +1.0f },   /* 第 7 条：电机 1 回升到下降前（抵消第 5 条） */
     { ACT_SERVO1,   242.0f },  /* 第 8 条：1 号舵机 -> 242° */
-    { ACT_STEPPER2, -1.4f },   /* 第 9 条：步进电机 2 反转 1.4 圈 */
+    { ACT_STEPPER2, -1.6f },   /* 第 9 条：步进电机 2 反转 1.6 圈 */
     { ACT_STEPPER1, -1.0f },   /* 第 10 条：步进电机 1 反转 1.0 圈 */
     { ACT_SERVO3,   50.0f },   /* 第 11 条：3 号舵机 -> 50° */
     { ACT_STEPPER1, +1.0f },   /* 第 12 条：电机 1 回升到第 10 条下降前 */
-    { ACT_STEPPER2, +1.4f },   /* 第 13 条：电机 2 回到原来的角度（抵消第 9 条的 -1.4） */
+    { ACT_STEPPER2, +1.6f },   /* 第 13 条：电机 2 回到原来的角度（抵消第 9 条的 -1.6） */
     { ACT_SERVO1,   70.0f },   /* 第 14 条：1 号舵机 -> 70° */
     { ACT_SERVO2_REL, +90.0f },/* 第 15 条：2 号舵机 +90°（跑完发 001_OK，等第 2 个目标） */
     { ACT_STEPPER1, -1.0f },   /* 第 16 条：步进电机 1 反转 1.0 圈 */
     { ACT_SERVO3,   0.0f },    /* 第 17 条：3 号舵机 -> 0° */
     { ACT_STEPPER1, +1.0f },   /* 第 18 条：电机 1 回升 +1.0 圈（抵消第 16 条） */
     { ACT_SERVO1,   242.0f },  /* 第 19 条：1 号舵机 -> 242° */
-    { ACT_STEPPER2, -1.5f },   /* 第 20 条：步进电机 2 反转 1.5 圈 */
+    { ACT_STEPPER2, -1.6f },   /* 第 20 条：步进电机 2 反转 1.6 圈 */
     { ACT_STEPPER1, -1.0f },   /* 第 21 条：步进电机 1 反转 1.0 圈 */
     { ACT_SERVO3,   50.0f },   /* 第 22 条：3 号舵机 -> 50° */
     { ACT_STEPPER1, +1.0f },   /* 第 23 条：电机 1 回升到第 21 条下降前 */
-    { ACT_STEPPER2, +1.5f },   /* 第 24 条：电机 2 回到原来的角度 */
+    { ACT_STEPPER2, +1.6f },   /* 第 24 条：电机 2 回到原来的角度 */
     { ACT_SERVO1,   70.0f },   /* 第 25 条：1 号舵机 -> 70° */
     { ACT_SERVO2_REL, +90.0f },/* 第 26 条：2 号舵机 +90°（跑完发 002_OK，等第 3 个目标） */
     { ACT_STEPPER1, -1.0f },   /* 第 27 条：步进电机 1 反转 1.0 圈（第 3 个目标到位后） */
     { ACT_SERVO3,   0.0f },    /* 第 28 条：3 号舵机 -> 0°（之后重复第 7～14 条） */
     { ACT_STEPPER1, +1.0f },   /* 第 29 条：电机 1 回升（同第 7 条） */
     { ACT_SERVO1,   242.0f },  /* 第 30 条：1 号舵机 -> 242°（同第 8 条） */
-    { ACT_STEPPER2, -1.5f },   /* 第 31 条：步进电机 2 反转 1.5 圈 */
+    { ACT_STEPPER2, -1.6f },   /* 第 31 条：步进电机 2 反转 1.6 圈 */
     { ACT_STEPPER1, -1.0f },   /* 第 32 条：步进电机 1 反转 1.0 圈（同第 10 条） */
     { ACT_SERVO3,   50.0f },   /* 第 33 条：3 号舵机 -> 50°（同第 11 条） */
     { ACT_STEPPER1, +1.0f },   /* 第 34 条：电机 1 回升（同第 12 条） */
-    { ACT_STEPPER2, +1.5f },   /* 第 35 条：电机 2 回到原来的角度 */
+    { ACT_STEPPER2, +1.6f },   /* 第 35 条：电机 2 回到原来的角度 */
     { ACT_SERVO1,   70.0f },   /* 第 36 条：1 号舵机 -> 70°（同第 14 条，最后一条） */
     { ACT_STEPPER2, -2.0f },   /* 第 37 条：步进电机 2 反转 2.0 圈（抓完收回） */
     { ACT_SERVO3,   70.0f },   /* 第 38 条：3 号舵机 -> 70°（搬运姿态） */
     /* 下面继续加，例如：
        { ACT_SERVO2,   45.0f },
-       { ACT_STEPPER2, -1.5f }, */
+       { ACT_STEPPER2, -1.6f }, */
 };
 const u8 g_action_count = (u8)(sizeof(actions) / sizeof(actions[0]));
 
@@ -3174,7 +3096,7 @@ u8 Place_Task(const SeqParams_t *p)
                 }
 
                 if (s_place_gain_y < 0.08f) { s_place_gain_y = 0.08f; }
-                if (s_place_gain_y > 1.00f) { s_place_gain_y = 1.00f; }
+                if (s_place_gain_y > PLACE_GAIN_MAX) { s_place_gain_y = PLACE_GAIN_MAX; }
             }
 
             s_place_prev_y = yerr;
@@ -3230,7 +3152,7 @@ u8 Place_Task(const SeqParams_t *p)
                 }
 
                 if (s_place_gain_x < 0.08f) { s_place_gain_x = 0.08f; }
-                if (s_place_gain_x > 1.00f) { s_place_gain_x = 1.00f; }
+                if (s_place_gain_x > PLACE_GAIN_MAX) { s_place_gain_x = PLACE_GAIN_MAX; }
             }
 
             s_place_prev_x = xerr;

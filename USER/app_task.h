@@ -52,7 +52,6 @@ void Oled_Show(u8 force);
 void QR_ParseGroups(const char *line);
 void QR_OledShow(const char *line);
 void QR_Task(void);
-void QR_KeyLongPress(u8 stage);
 void Grab_Reset(void);
 u8   Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count);
 void Grab_ShowDebug(void);

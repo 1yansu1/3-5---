@@ -37,7 +37,10 @@
 #include "uart5.h"            /* UART5 接收（PC12/PD2）：文件末尾的 UART5_IRQHandler 转发它的中断 */
 #include "x42s.h"            /* X42S 反馈串口：USART2 PD5/PD6、UART4 PC10/PC11 */
 #include "wheel_x42s.h"      /* 底盘四个 X42S 步进：USART6 PC6=TX / PC7=RX */
-#include "tick.h"               /* 1ms 系统心跳（TIM7） */
+#include "tick.h"
+#include "imu.h"               /* 1ms 系统心跳（TIM7） */
+#include "app_config.h"        /* STEPPER_DEMO_ENABLE, radar UART selection */
+#include "radar_uart_port.h"   /* radar on USART2 PD5/PD6 */
 
 
 /** @addtogroup Template_Project
@@ -176,6 +179,9 @@ void TIM1_CC_IRQHandler(void)
   */
 void EXTI15_10_IRQHandler(void)
 {
+    /* IMU software UART start bit on PD11 (EXTI line 11). */
+    IMU_SoftUart_ExtiIRQHandler();
+
     /* 车的编码器先跑：它只读一次 EXTI->PR，先处理就不怕后面的把标志清掉 */
     WheelEncoder_ExtiIRQHandler();
 
@@ -228,6 +234,12 @@ void TIM7_IRQHandler(void)
     Tick_IRQHandler();
 }
 
+/* IMU software UART bit timer (TIM6). */
+void TIM6_DAC_IRQHandler(void)
+{
+    IMU_SoftUart_TimerIRQHandler();
+}
+
 /**
   * @brief  USART3 全局中断：串口3（PD8 = TX / PD9 = RX）接收。
   *         真正干活的在 HARDWARE/USART/usart3.c 的 USART3_RxIRQHandler()，
@@ -241,7 +253,13 @@ void USART3_IRQHandler(void)
 /* X42S 反馈串口中断：收到字节后由 x42s.c 的环形缓冲取走 */
 void USART2_IRQHandler(void)
 {
+#if (STEPPER_DEMO_ENABLE != 0)
+    /* Old X42S axis-1 feedback (only used by the stepper demo). */
     X42S_USART2_IRQHandler();
+#else
+    /* USART2 is free; used by the radar link. */
+    RadarUartPort_IRQHandler();
+#endif
 }
 
 void UART4_IRQHandler(void)
