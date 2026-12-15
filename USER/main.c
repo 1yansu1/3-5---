@@ -234,18 +234,19 @@ int main(void)
 #if (IMU_DEBUG_TXT != 0)
         {
             static u32  imu_dbg_tick = 0U;
-            static char imu_dbg_line[96];
+            static char imu_dbg_line[128];
 
             if (Tick_Elapsed(imu_dbg_tick) >= 500U)
             {
                 imu_dbg_tick = Tick_Get();
                 sprintf(imu_dbg_line,
-                        "IMU rdy=%u yaw=%d rx=%lu frm=%lu eul=%lu err=%lu\r\n",
+                        "IMU rdy=%u yaw=%d rx=%lu frm=%lu eul=%lu raw=%lu err=%lu\r\n",
                         (unsigned)IMU_IsReady(),
                         (int)IMU_GetYaw(),
                         (unsigned long)g_imu_uart_dbg.rx_bytes,
                         (unsigned long)g_imu_uart_dbg.frames,
                         (unsigned long)g_imu_uart_dbg.euler_frames,
+                        (unsigned long)g_imu_uart_dbg.raw_frames,
                         (unsigned long)g_imu_uart_dbg.checksum_errors);
                 USART1_SendTxt(imu_dbg_line);
             }

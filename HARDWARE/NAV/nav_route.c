@@ -59,13 +59,13 @@ static NavStop_t s_route[] =
 {
     /* cx  cy  heading  action                 pause                extra_mm extra_r extra_l extra_first
        所有站统一按 50mm/格 × NAV_DIST_GAIN_PCT 走；个别分段微调用 extra_*，
-       数值集中在 app_config.h 的 NAV_QR_RAW_2ND_MM / NAV_ROUGH_STORE_2ND_MM。 */
+       数值集中在 app_config.h 的 NAV_QR_RAW_1ST_MM / NAV_QR_RAW_2ND_MM / NAV_ROUGH_STORE_2ND_MM / NAV_STORE_RAW_2ND_MM。 */
     { 40U, 25U,   0U,   NAV_ACT_QR,           1000U,               0, 0, 0, 0},  /* 二维码板前 */
-    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, 0, 0, NAV_QR_RAW_2ND_MM, 0},  /* 原料区：第二段（左/现场向上）多走 */
+    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, 0, 0, NAV_QR_RAW_2ND_MM, NAV_QR_RAW_1ST_MM},  /* 原料区：第一段（上/现场向右）少走，第二段（左/现场向上）多走 */
     { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS, 0, 0, 0, 0},  /* 粗加工区 */
     { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                  0, 0, 0, 0},  /* 原地取 */
     {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, NAV_ROUGH_STORE_2ND_MM, 0, 0, 70},  /* 暂存区：第二段（上/现场向右）多走，第一段仍补 70 */
-    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, 0, 0, 0, -NAV_ROUGH_STORE_2ND_MM},  /* 第二批原料区：第一段（上/现场向右）少走，抵消上一站 */
+    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, 0, NAV_STORE_RAW_2ND_MM, 0, -NAV_ROUGH_STORE_2ND_MM},  /* 第二批原料区：第一段（上/现场向右）少走，第二段（右/现场向下）多走 */
     { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS, 0, 0, 0, 0},
     { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                  0, 0, 0, 0},
     {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, NAV_ROUGH_STORE_2ND_MM, 0, 0, 70},  /* 第二批暂存区：同上 */
@@ -137,8 +137,7 @@ static s16 s_turn_speed_use   = (s16)NAV_TURN_SPEED;  /* 下一次 Nav_StartTurn 用
 static u8  s_qr_ready = 0U;     /* 1 = 已收到二维码内容，二维码位不用等 */
 static u8    s_qr_back_ok = 0U;        /* 1 = 扫完码要转回到达时的角度 */
 static u8    s_qr_back_started = 0U;   /* 1 = 回转动作已启动 */
-static float s_qr_back_yaw = 0.0f;     /* 到达二维码停稳时的 yaw */
-static s16   s_qr_back_heading = 0;    /* 那个 yaw 对应的场地角度 */
+static s16   s_qr_back_heading = 0;    /* 到达二维码停稳时的场地角度 */
 static u8  s_turn_verify_wait = 0U; /* 1 = 转完后正在等停稳再量一次 */
 static u8  s_turn_verify_cnt  = 0U; /* 已经补过几次小修正 */
 static u32 s_turn_verify_tick = 0U; /* 开始等待/开始补修正的时刻 */
@@ -754,6 +753,11 @@ void Nav_Task(void)
                 {
                     s_turn_extra_deg = NAV_ZONE2_FIRST_TRIM_DEG;
                 }
+                /* 二维码 -> 原料区：第一段结束、转入第二段那一下转弯单独少转一点 */
+                else if ((s_stop_idx == 1U) && (s_run_idx == 1U))
+                {
+                    s_turn_extra_deg = NAV_QR_RAW_2ND_TURN_TRIM_DEG;
+                }
 
                 Nav_StartTurn(target, NAV_ST_DRIVE);
 #endif
@@ -1004,7 +1008,6 @@ void Nav_Task(void)
                     /* 启停区2：进二维码位时先记下当前车头，扫完码要转回这个角度 */
                     if ((s_start_idx == 1U) && (stop->action == NAV_ACT_QR))
                     {
-                        s_qr_back_yaw     = CarPID_GetYaw();
                         s_qr_back_heading = s_heading;
                         s_qr_back_ok      = 1U;
                     }
@@ -1085,12 +1088,18 @@ void Nav_Task(void)
                这样扫码那一转准不准都不会带进后面的直行里。 */
             if (s_qr_back_started == 0U)
             {
-                float d = s_qr_back_yaw - CarPID_GetYaw();
+                /* 按“到达时的场地 heading”和当前 heading 的差值来转回。
+                   不能直接拿记录的 yaw 差值：去程面向二维码是顺时针，
+                   目标里已经少转了（顺/逆时针补偿不同），用 yaw 差值
+                   原路返回会把这部分少转吃掉，回正就会偏少。 */
+                s16 dh = (s16)s_qr_back_heading - (s16)s_heading;
+                float d;
                 float mag;
                 float cancel = 0.0f;
 
-                while (d > 180.0f)  { d -= 360.0f; }
-                while (d < -180.0f) { d += 360.0f; }
+                while (dh > 180)  { dh -= 360; }
+                while (dh < -180) { dh += 360; }
+                d = (float)(-dh);
 
                 if ((d < 0.2f) && (d > -0.2f))
                 {

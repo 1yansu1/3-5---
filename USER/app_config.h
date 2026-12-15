@@ -332,11 +332,11 @@
    编码器比例每次上电固定、不做学习，所以重启后行为一致。
    修正环是外环：IMU yaw 误差 -> 差速 mm/s；X42S 内部速度环是内环。 */
 #define CAR_PID_TURN_CLOSED_ENABLE       1    /* 1 = 编码器前馈 + IMU 闭环修正；0 = 只走编码器 */
-#define CAR_PID_TURN_CLOSED_MIN_DEG      5.0f    /* 小于此角度不做闭环，视觉小修正交给摄像头 */
+#define CAR_PID_TURN_CLOSED_MIN_DEG      2.5f    /* 小于此角度不做 IMU 闭环，只用编码器前馈（原 5.0） */
 #define CAR_PID_TURN_CLOSED_TOL_DEG      0.25f   /* 90° 收得更紧，减少最后停位误差 */
-#define CAR_PID_TURN_CLOSED_BIAS_DEG     (-0.25f) /* 普通/90° 闭环目标少转 0.25°（比上一版多转 0.25°） */
-#define CAR_PID_TURN_CLOSED_BIAS_BIG_DEG (-0.25f) /* 单次大角度也少转 0.25° */
-#define CAR_PID_TURN_CW_EXTRA_DEG       2.0f    /* 所有顺时针转弯少转 2 度（顺时针比上一版少转 0.25°） */
+#define CAR_PID_TURN_CLOSED_BIAS_DEG     (0.0f)   /* 不加通用偏置，统一误差用陀螺仪比例校准 */
+#define CAR_PID_TURN_CLOSED_BIAS_BIG_DEG (0.0f)   /* 测试：关闭 180° 少转补偿 */
+#define CAR_PID_TURN_CW_EXTRA_DEG       1.5f    /* 顺时针转弯单独少转一点（负值=多转，正值=少转） */
 #define CAR_PID_TURN_CLOSED_MAX_ERR_DEG  12.0f   /* 30° 会放行 IMU 跳变，转弯偶发多转；收到 12°，正常编码器偏差仍能修 */
 #define CAR_PID_TURN_CLOSED_RATE_TOL_DPS 4.0f    /* 更低角速度才算停稳 */
 #define CAR_PID_TURN_CLOSED_W_MAX        60.0f   /* 修正时最大差速 mm/s */
@@ -348,6 +348,9 @@
 #define CAR_PID_TURN_CLOSED_MAX_MS       2000U   /* 单次修正最长时间 */
 #define CAR_PID_TURN_CLOSED_SETTLE_MS    200U    /* 停稳确认加长到 200ms */
 #define CAR_PID_TURN_CLOSED_MAX_ROUNDS   3U      /* 允许第 3 次微修 */
+/* 闭环修正改位置模式小步：每次按误差比例补一点，停稳后再量，避免速度 PID 最小速度来回蹭 */
+#define CAR_PID_TURN_CLOSED_POS_GAIN     0.85f   /* 每次修正误差的比例（0~1） */
+#define CAR_PID_TURN_CLOSED_POS_SPEED    120.0f  /* 修正小步的位置模式速度 mm/s */
 
 
 
@@ -384,18 +387,25 @@
 #define NAV_STRAFE_SIGN         (-1)
 
 #define NAV_TURN_SPEED          500
-#define NAV_TURN_180_TRIM_DEG   (-0.5f)  /* 180 由两个 90 组成；最后那个 90 再少 0.5° */
+#define NAV_TURN_180_TRIM_DEG   (0.0f)   /* 测试：关闭 180 路径末弯补偿 */
+/* 二维码区 -> 原料区：第一段走完、转弯进入第二段（现场看往上去原料区）
+   那一下 90° 转弯单独再少转一点（负值 = 少转）。 */
+#define NAV_QR_RAW_2ND_TURN_TRIM_DEG (0.0f)
 
 /* 直线距离整体放大百分比：真车会打滑、实际走不到编码器算的距离，
    105 = 每段直线多走 5%。回启停区最后一段不加，免得顶墙。 */
 #define NAV_DIST_GAIN_PCT       100   /* 2026-12-14 整体距离再放长，95 -> 100（栅格名义距离） */
 
 /* 分段距离微调（正值 = 多走，负值 = 少走；只影响指定的那一段） */
+/* 二维码区 -> 原料区：第一段（图上，现场看是向右）少走的毫米数（负值 = 少走） */
+#define NAV_QR_RAW_1ST_MM        (-50)
 /* 二维码区 -> 原料区：第二段（向车头左，现场看是向上）多走的毫米数 */
 #define NAV_QR_RAW_2ND_MM        50
 /* 粗加工区 -> 暂存区：第二段（图上）多走这么多；
    暂存区 -> 原料区：第一段（图上，同一方向）就少走相同的量，抵消偏移。 */
-#define NAV_ROUGH_STORE_2ND_MM   50
+#define NAV_ROUGH_STORE_2ND_MM   120
+/* 暂存区 -> 原料区：第二段（图右，现场看是向下）多走的毫米数 */
+#define NAV_STORE_RAW_2ND_MM     50
 
 /* 起步先斜走一段（车头方向不变），然后照常走 A* 路线。
    NAV_START_DIAG_SIDE：0 = 车头左前方，1 = 车头右前方。 */
@@ -452,7 +462,7 @@
    启停区 2 从（40,40）到二维码（40,25）只有 15 格 = 750mm。
    这里补 150mm，使启停区 2 这一段和启停区 1 一样都是 900mm。 */
 #define NAV_ZONE2_QR_EXTRA_MM      150     /* 750 + 150 = 900mm，与启停区 1 相同 */
-#define NAV_ZONE2_CW_EXTRA_DEG     1.0f    /* 启停区2顺时针总额 2.0全局 + 0.5基础 + 1.0专属 = 3.5° */
+#define NAV_ZONE2_CW_EXTRA_DEG     0.0f    /* 测试：关闭启停区2专属顺时针补偿 */
 
 /* 每个点位默认停多久（ms）。原料区抓取 / 粗加工区对位会等动作完成，
    完成后 Nav_ActionDone() 跳过剩余等待；其余点位只按这个时间停车。 */

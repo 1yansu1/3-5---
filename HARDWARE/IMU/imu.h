@@ -85,6 +85,7 @@ typedef struct
     volatile u32 rx_bytes;        /* bytes popped from the UART ring */
     volatile u32 frames;          /* checksum-valid frames (any function) */
     volatile u32 euler_frames;    /* valid 0x26 Euler frames */
+    volatile u32 raw_frames;      /* valid 0x04 raw frames (gyro Z integration) */
     volatile u32 checksum_errors; /* bad checksum frames */
     volatile u8  alive;           /* 1 = Euler frame within 500ms */
     volatile float yaw;           /* last valid Euler yaw, degrees */

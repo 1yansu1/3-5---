@@ -98,7 +98,7 @@ static float to_float(const u8 *bytes)
 /*===================== Software UART on PD10/PD11 =====================*/
 #if (IMU_USE_UART != 0)
 
-#define IMU_UART_RX_BUF_SIZE     256U
+#define IMU_UART_RX_BUF_SIZE     1024U
 #define IMU_UART_RX_BUF_MASK     (IMU_UART_RX_BUF_SIZE - 1U)
 #define IMU_UART_FRAME_HEAD1     0x7EU
 #define IMU_UART_FRAME_HEAD2     0x23U
@@ -110,6 +110,7 @@ static float to_float(const u8 *bytes)
 #define IMU_UART_FIRST_ARR       ((u16)((IMU_UART_TIMER_CLOCK_HZ * 5U) / (IMU_UART_BAUD * 4U)))
 
 static volatile u8  s_uart_rx_buf[IMU_UART_RX_BUF_SIZE];
+static volatile u32 s_uart_rx_ms[IMU_UART_RX_BUF_SIZE];
 static volatile u16 s_uart_rx_head = 0U;
 static volatile u16 s_uart_rx_tail = 0U;
 
@@ -131,6 +132,28 @@ static u8    s_uart_new_euler = 0U;
 static u8    s_uart_alive = 0U;
 static u32   s_uart_last_euler_ms = 0U;
 static u32   s_uart_bit_cycles = 0U;
+
+/* Raw gyro Z integration for turn control (6-axis style).
+   The module fused Euler yaw can be disturbed by vibration/magnetometer;
+   integrate the raw gyro Z at each 0x04 frame for relative turns.
+   Bias is calibrated at standstill; Euler remains fallback if no raw frames. */
+#define IMU_GYRO_YAW_LPF_ALPHA      0.55f
+#define IMU_GYRO_YAW_MAX_DPS        900.0f
+#define IMU_GYRO_Z_SIGN             1.0f
+/* Raw gyro sensitivity calibration: nominal 2000/32767 can be a few % off;
+   0.955 makes a physical 90 deg read 90 deg. Smaller = car turns more. */
+#define IMU_GYRO_Z_SCALE            0.990f
+static u8    s_gyro_have_last = 0U;
+static u32   s_gyro_last_ms = 0U;
+static u8    s_gyro_calib_done = 0U;
+static float s_gyro_bias_dps = 0.0f;
+static float s_gyro_calib_sum = 0.0f;
+static u32   s_gyro_calib_ms = 0U;
+static float s_gyro_yaw_deg = 0.0f;
+static float s_gyro_z_filt_dps = 0.0f;
+static u8    s_gyro_yaw_active = 0U;
+static float s_gyro_stat_sum = 0.0f;
+static u32   s_gyro_stat_ms = 0U;
 
 static void IMU_SoftUart_DelayCycles(u32 cycles)
 {
@@ -223,15 +246,119 @@ void IMU_SoftUart_RequestEuler(void)
 static void IMU_SoftUart_PushByte(u8 b)
 {
     u16 next = (u16)((s_uart_rx_head + 1U) & IMU_UART_RX_BUF_MASK);
+    u32 ms = Tick_Get();
 
     if (next != s_uart_rx_tail)
     {
         s_uart_rx_buf[s_uart_rx_head] = b;
+        s_uart_rx_ms[s_uart_rx_head] = ms;
         s_uart_rx_head = next;
     }
 }
 
-static void IMU_SoftUart_ParseFrame(u8 func, const u8 *data, u16 data_len)
+/* Integrate raw gyro Z into a relative yaw (degrees, CCW positive).
+   Called from the 0x04 raw frame parser with the frame capture timestamp. */
+static void IMU_GyroOnFrame(float gz_dps, u32 frame_ms)
+{
+    u32   dt;
+    float unbiased;
+    float inst;
+
+    gz_dps *= (IMU_GYRO_Z_SIGN * IMU_GYRO_Z_SCALE);
+
+    if (s_gyro_have_last == 0U)
+    {
+        s_gyro_have_last = 1U;
+        s_gyro_last_ms = frame_ms;
+        return;
+    }
+
+    dt = (u32)(frame_ms - s_gyro_last_ms);
+    if (dt == 0U)
+    {
+        return;
+    }
+    if (dt > 200U)
+    {
+        /* 断帧太久：只同步时间戳，别把这一大段空白算进角度；
+           已激活时重新对齐到 Euler，避免回来的第一帧角度跳变。 */
+        s_gyro_last_ms = frame_ms;
+        s_gyro_calib_sum = 0.0f;
+        s_gyro_calib_ms = 0U;
+        s_gyro_stat_sum = 0.0f;
+        s_gyro_stat_ms = 0U;
+        if (s_gyro_yaw_active != 0U)
+        {
+            s_gyro_yaw_deg = g_imu.euler[2];
+            s_gyro_z_filt_dps = 0.0f;
+        }
+        return;
+    }
+    s_gyro_last_ms = frame_ms;
+
+    if (s_gyro_calib_done == 0U)
+    {
+        /* 上电静止标定零偏；有转动就重新计时 */
+        if ((s_stationary == 0U) || (gz_dps > 5.0f) || (gz_dps < -5.0f))
+        {
+            s_gyro_calib_sum = 0.0f;
+            s_gyro_calib_ms = 0U;
+            return;
+        }
+        s_gyro_calib_sum += gz_dps * ((float)dt / 1000.0f);
+        s_gyro_calib_ms += dt;
+        if (s_gyro_calib_ms >= IMU_CALIB_TIME_MS)
+        {
+            inst = s_gyro_calib_sum / ((float)s_gyro_calib_ms / 1000.0f);
+            if ((inst <= IMU_CALIB_MAX_DPS) && (inst >= -IMU_CALIB_MAX_DPS))
+            {
+                s_gyro_bias_dps = inst;
+            }
+            else
+            {
+                s_gyro_bias_dps = 0.0f;
+            }
+            s_gyro_z_filt_dps = 0.0f;
+            s_gyro_yaw_deg = g_imu.euler[2];
+            s_gyro_yaw_active = 1U;
+            s_gyro_calib_done = 1U;
+            s_gyro_stat_sum = 0.0f;
+            s_gyro_stat_ms = 0U;
+        }
+        return;
+    }
+
+    unbiased = gz_dps - s_gyro_bias_dps;
+    if (unbiased > IMU_GYRO_YAW_MAX_DPS)   { unbiased = IMU_GYRO_YAW_MAX_DPS; }
+    if (unbiased < -IMU_GYRO_YAW_MAX_DPS)  { unbiased = -IMU_GYRO_YAW_MAX_DPS; }
+
+    s_gyro_z_filt_dps += IMU_GYRO_YAW_LPF_ALPHA * (unbiased - s_gyro_z_filt_dps);
+    s_gyro_yaw_deg += s_gyro_z_filt_dps * ((float)dt / 1000.0f);
+
+    /* 停车时慢速修正零偏，跟温度漂移 */
+    if ((s_stationary != 0U) && (unbiased > -1.5f) && (unbiased < 1.5f))
+    {
+        s_gyro_stat_sum += unbiased * ((float)dt / 1000.0f);
+        s_gyro_stat_ms += dt;
+        if (s_gyro_stat_ms >= 1000U)
+        {
+            inst = s_gyro_stat_sum / ((float)s_gyro_stat_ms / 1000.0f);
+            if ((inst > -1.0f) && (inst < 1.0f))
+            {
+                s_gyro_bias_dps += 0.25f * (inst - s_gyro_bias_dps);
+            }
+            s_gyro_stat_sum = 0.0f;
+            s_gyro_stat_ms = 0U;
+        }
+    }
+    else
+    {
+        s_gyro_stat_sum = 0.0f;
+        s_gyro_stat_ms = 0U;
+    }
+}
+
+static void IMU_SoftUart_ParseFrame(u8 func, const u8 *data, u16 data_len, u32 frame_ms)
 {
     const float RAD2DEG = 57.2957795f;
 
@@ -249,7 +376,7 @@ static void IMU_SoftUart_ParseFrame(u8 func, const u8 *data, u16 data_len)
         g_imu_uart_dbg.yaw = s_uart_euler[2];
         s_uart_new_euler = 1U;
         s_uart_alive = 1U;
-        s_uart_last_euler_ms = Tick_Get();
+        s_uart_last_euler_ms = frame_ms;
     }
     else if (func == IMU_FUNC_RAW_ACCEL)
     {
@@ -271,10 +398,12 @@ static void IMU_SoftUart_ParseFrame(u8 func, const u8 *data, u16 data_len)
         s_uart_mag[0] = (float)to_int16(&data[12]) * mag_ratio;
         s_uart_mag[1] = (float)to_int16(&data[14]) * mag_ratio;
         s_uart_mag[2] = (float)to_int16(&data[16]) * mag_ratio;
+        g_imu_uart_dbg.raw_frames++;
+        IMU_GyroOnFrame(s_uart_gyro[2] * RAD2DEG, frame_ms);
     }
 }
 
-static void IMU_SoftUart_ParseByte(u8 b)
+static void IMU_SoftUart_ParseByte(u8 b, u32 rx_ms)
 {
     u16 data_len;
     u8 cs;
@@ -334,7 +463,7 @@ static void IMU_SoftUart_ParseByte(u8 b)
                 if (cs == s_uart_frame_buf[data_len - 1U])
                 {
                     g_imu_uart_dbg.frames++;
-                    IMU_SoftUart_ParseFrame(s_uart_frame_func, s_uart_frame_buf, data_len);
+                    IMU_SoftUart_ParseFrame(s_uart_frame_func, s_uart_frame_buf, data_len, rx_ms);
                 }
                 else
                 {
@@ -352,14 +481,16 @@ static void IMU_SoftUart_ParseByte(u8 b)
 
 void IMU_SoftUart_Poll(void)
 {
-    u8 b;
+    u8  b;
+    u32 ms;
 
     while (s_uart_rx_tail != s_uart_rx_head)
     {
         b = s_uart_rx_buf[s_uart_rx_tail];
+        ms = s_uart_rx_ms[s_uart_rx_tail];
         s_uart_rx_tail = (u16)((s_uart_rx_tail + 1U) & IMU_UART_RX_BUF_MASK);
         g_imu_uart_dbg.rx_bytes++;
-        IMU_SoftUart_ParseByte(b);
+        IMU_SoftUart_ParseByte(b, ms);
     }
 }
 
@@ -1314,6 +1445,15 @@ u8 IMU_IsReady(void)
 
 float IMU_GetYaw(void)
 {
+#if (IMU_USE_UART != 0)
+    if ((s_gyro_yaw_active != 0U) && (Tick_Elapsed(s_gyro_last_ms) <= 200U))
+    {
+        float y = s_gyro_yaw_deg;
+        while (y > 180.0f)  { y -= 360.0f; }
+        while (y < -180.0f) { y += 360.0f; }
+        return y;
+    }
+#endif
     return g_imu.euler[2];
 }
 

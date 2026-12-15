@@ -144,12 +144,7 @@ static PID_t s_dist_pid;                    /* 距离外环：剩余距离 -> 前向 mm/s（
 static PID_t s_yaw_pid;                     /* 直行航向环：yaw 误差 -> 差速 mm/s */
 static PID_t s_turn_pid;                    /* 陀螺仪转弯环；编码器位置模式不走这里 */
 #if ((CAR_PID_TURN_USE_ENCODER != 0) && (CAR_PID_TURN_CLOSED_ENABLE != 0))
-static PID_t s_turn_closed_pid;             /* 编码器转弯后的 IMU 角度修正环 */
 static u8    s_turn_closed_rounds = 0U;
-static u32   s_turn_closed_start_ms = 0U;
-static u32   s_turn_closed_wait_ms = 0U;
-static float s_turn_closed_last_yaw = 0.0f;
-static float s_turn_closed_rate = 0.0f;
 #endif
 
 /*===================== 小工具 =====================*/
@@ -401,8 +396,6 @@ static u8 CarPID_StartCommon(u8 mode)
     s_turn_enc_phase   = 0U;
 #if ((CAR_PID_TURN_USE_ENCODER != 0) && (CAR_PID_TURN_CLOSED_ENABLE != 0))
     s_turn_closed_rounds = 0U;
-    s_turn_closed_rate   = 0.0f;
-    PID_Reset(&s_turn_closed_pid);
 #endif
 #endif
     s_yaw_start   = s_yaw_cont;
@@ -761,10 +754,8 @@ static void CarPID_ControlTurnEncoder(float dt, float dt_rate)
 {
 #if (CAR_PID_TURN_CLOSED_ENABLE != 0)
     float err;
-    float yaw_now;
-    float rate;
-    float w;
 #endif
+    u32 settle_ms;
 
     (void)dt;
     (void)dt_rate;
@@ -773,11 +764,6 @@ static void CarPID_ControlTurnEncoder(float dt, float dt_rate)
     {
         CarPID_Finish(CARPID_ERROR);
         return;
-    }
-
-    if (dt_rate < 0.001f)
-    {
-        dt_rate = 0.001f;
     }
 
     if (s_turn_enc_phase == 1U)
@@ -794,126 +780,42 @@ static void CarPID_ControlTurnEncoder(float dt, float dt_rate)
 
     if (s_turn_enc_phase == 2U)
     {
-        if (Tick_Elapsed(s_turn_enc_wait_ms) < CAR_PID_TURN_ENC_SETTLE_MS)
+#if (CAR_PID_TURN_CLOSED_ENABLE != 0)
+        settle_ms = (s_turn_closed_rounds == 0U) ? CAR_PID_TURN_ENC_SETTLE_MS
+                                                 : CAR_PID_TURN_CLOSED_SETTLE_MS;
+#else
+        settle_ms = CAR_PID_TURN_ENC_SETTLE_MS;
+#endif
+        if (Tick_Elapsed(s_turn_enc_wait_ms) < settle_ms)
         {
             return;
         }
 
 #if (CAR_PID_TURN_CLOSED_ENABLE != 0)
-        /* 大角度才做闭环修正；视觉对位的小角度由摄像头下一轮迭代 */
+        /* 位置模式闭环小步修正：每次把残差按比例补一部分，停稳后再量。
+           不用速度 PID 连续追（最小速度会造成来回蹭/过冲），
+           每次都是位置模式主动停住，重复性更好。 */
         if ((CarPID_AbsF(s_turn_enc_cmd_deg) >= CAR_PID_TURN_CLOSED_MIN_DEG) &&
             (s_turn_closed_rounds < CAR_PID_TURN_CLOSED_MAX_ROUNDS))
         {
-            /* 不折返到 ±180：yaw 是连续量，180 度转弯要保持原转向；
-               折返会在 180 度边界选错方向。 */
             err = s_turn_target_abs - s_yaw_cont;
 
             if ((CarPID_AbsF(err) > CAR_PID_TURN_CLOSED_TOL_DEG) &&
                 (CarPID_AbsF(err) <= CAR_PID_TURN_CLOSED_MAX_ERR_DEG))
             {
                 s_turn_closed_rounds++;
-                s_turn_closed_start_ms = Tick_Get();
-                s_turn_closed_last_yaw = s_yaw_cont;
-                s_turn_closed_rate     = 0.0f;
-
-                PID_Reset(&s_turn_closed_pid);
-
-                s_turn_cmd       = 0.0f;
-                s_turn_enc_phase = 3U;
+                CarPID_TurnEncoderMove(err * CAR_PID_TURN_CLOSED_POS_GAIN,
+                                       CAR_PID_TURN_CLOSED_POS_SPEED);
+                s_turn_enc_phase = 1U;
                 return;
             }
         }
 #endif
 
-        /* 不需要闭环或已经在容差内：记录显示误差并完成 */
         s_turn_err_final = s_turn_enc_cmd_deg - (s_yaw_cont - s_turn_enc_yaw0);
         CarPID_Finish(CARPID_DONE);
         return;
     }
-
-#if (CAR_PID_TURN_CLOSED_ENABLE != 0)
-    if (s_turn_enc_phase == 3U)
-    {
-        /* 超时保护：修正太久就结束，误差留给下一段直行航向环 */
-        if (Tick_Elapsed(s_turn_closed_start_ms) >= CAR_PID_TURN_CLOSED_MAX_MS)
-        {
-            s_turn_cmd = 0.0f;
-            WheelX_StopAll();
-            s_turn_closed_wait_ms = Tick_Get();
-            s_turn_enc_phase = 4U;
-            return;
-        }
-
-        yaw_now = s_yaw_cont;
-        err = s_turn_target_abs - yaw_now;
-
-        /* IMU jump / gross error: abandon the trim, keep the encoder result. */
-        if (CarPID_AbsF(err) > CAR_PID_TURN_CLOSED_MAX_ERR_DEG)
-        {
-            s_turn_cmd = 0.0f;
-            WheelX_StopAll();
-            s_turn_closed_wait_ms = Tick_Get();
-            s_turn_enc_phase = 4U;
-            return;
-        }
-
-        rate = (yaw_now - s_turn_closed_last_yaw) / dt_rate;
-        s_turn_closed_last_yaw = yaw_now;
-        s_turn_closed_rate += CAR_PID_SPEED_LPF * (rate - s_turn_closed_rate);
-
-        /* 到位且基本停稳：刹车，进入停稳确认 */
-        if ((CarPID_AbsF(err) <= CAR_PID_TURN_CLOSED_TOL_DEG) &&
-            (CarPID_AbsF(s_turn_closed_rate) <= CAR_PID_TURN_CLOSED_RATE_TOL_DPS))
-        {
-            s_turn_cmd = 0.0f;
-            WheelX_StopAll();
-            s_turn_closed_wait_ms = Tick_Get();
-            s_turn_enc_phase = 4U;
-            return;
-        }
-
-        w = PID_Update(&s_turn_closed_pid, s_turn_target_abs, yaw_now, dt);
-
-        /* 离目标还远但 PID 输出太小时，给最小速度克服静摩擦 */
-        if ((CarPID_AbsF(err) > CAR_PID_TURN_CLOSED_TOL_DEG) &&
-            (CarPID_AbsF(w) < CAR_PID_TURN_CLOSED_W_MIN))
-        {
-            w = (err > 0.0f) ? CAR_PID_TURN_CLOSED_W_MIN
-                             : -CAR_PID_TURN_CLOSED_W_MIN;
-        }
-
-        if (w > CAR_PID_TURN_CLOSED_W_MAX)  { w = CAR_PID_TURN_CLOSED_W_MAX; }
-        if (w < -CAR_PID_TURN_CLOSED_W_MAX) { w = -CAR_PID_TURN_CLOSED_W_MAX; }
-
-        s_turn_cmd = w;
-        CarPID_Output(0.0f, 0.0f, w, dt);
-        return;
-    }
-
-    if (s_turn_enc_phase == 4U)
-    {
-        if (Tick_Elapsed(s_turn_closed_wait_ms) < CAR_PID_TURN_CLOSED_SETTLE_MS)
-        {
-            return;
-        }
-
-        err = s_turn_target_abs - s_yaw_cont;
-
-        /* 停稳后还在容差外：允许有限次再修一次 */
-        if ((CarPID_AbsF(err) > CAR_PID_TURN_CLOSED_TOL_DEG) &&
-            (CarPID_AbsF(err) <= CAR_PID_TURN_CLOSED_MAX_ERR_DEG) &&
-            (s_turn_closed_rounds < CAR_PID_TURN_CLOSED_MAX_ROUNDS))
-        {
-            s_turn_enc_phase = 2U;
-            s_turn_enc_wait_ms = Tick_Get();
-            return;
-        }
-
-        s_turn_err_final = s_turn_enc_cmd_deg - (s_yaw_cont - s_turn_enc_yaw0);
-        CarPID_Finish(CARPID_DONE);
-        return;
-    }
-#endif
 
     return;
 }
@@ -1118,13 +1020,6 @@ void CarPID_Init(void)
              -(float)MOTOR_SPEED_MAX, (float)MOTOR_SPEED_MAX);
     PID_SetIntegralLimit(&s_turn_pid, CAR_PID_TURN_I_LIMIT);
 
-#if ((CAR_PID_TURN_USE_ENCODER != 0) && (CAR_PID_TURN_CLOSED_ENABLE != 0))
-    PID_Init(&s_turn_closed_pid,
-             CAR_PID_TURN_CLOSED_KP, CAR_PID_TURN_CLOSED_KI, CAR_PID_TURN_CLOSED_KD,
-             -CAR_PID_TURN_CLOSED_W_MAX, CAR_PID_TURN_CLOSED_W_MAX);
-    PID_SetIntegralLimit(&s_turn_closed_pid, CAR_PID_TURN_CLOSED_I_LIMIT);
-    PID_SetDeadband(&s_turn_closed_pid, CAR_PID_TURN_CLOSED_TOL_DEG);
-#endif
 
     s_state        = CARPID_IDLE;
     s_mode         = CAR_MODE_NONE;
@@ -1395,6 +1290,8 @@ u8 CarPID_TurnAngleExtra(float yaw_deg, s16 speed, float extra_more_deg)
 {
 #if (CAR_PID_TURN_USE_ENCODER == 0)
     float mag;
+#else
+    float trim_scale;
 #endif
     if (yaw_deg == 0.0f)
     {
@@ -1453,6 +1350,14 @@ u8 CarPID_TurnAngleExtra(float yaw_deg, s16 speed, float extra_more_deg)
        补偿停稳后回弹/IMU 提前判到位导致的偏少。 */
     s_turn_trim_deg = 0.0f;
 #if (CAR_PID_TURN_CLOSED_ENABLE != 0)
+    /* 补偿量按角度比例缩放：>=90° 保持原值；小角度（视觉对位/回正）按比例变小，
+       避免 3° 的顺时针小转弯也被扣掉 3° 的固定少转量。 */
+    trim_scale = 1.0f;
+    if (CarPID_AbsF(yaw_deg) < 90.0f)
+    {
+        trim_scale = CarPID_AbsF(yaw_deg) / 90.0f;
+    }
+
     if (CarPID_AbsF(yaw_deg) >= CAR_PID_TURN_CLOSED_MIN_DEG)
     {
         if (CarPID_AbsF(yaw_deg) > 135.0f)
@@ -1462,21 +1367,21 @@ u8 CarPID_TurnAngleExtra(float yaw_deg, s16 speed, float extra_more_deg)
         }
         else
         {
-            s_turn_trim_deg = (yaw_deg > 0.0f) ? CAR_PID_TURN_CLOSED_BIAS_DEG
-                                               : -CAR_PID_TURN_CLOSED_BIAS_DEG;
+            s_turn_trim_deg = (yaw_deg > 0.0f) ? (CAR_PID_TURN_CLOSED_BIAS_DEG * trim_scale)
+                                               : (-CAR_PID_TURN_CLOSED_BIAS_DEG * trim_scale);
         }
     }
 
-    /* 顺时针（yaw_deg < 0）统一少转 2 度；逆时针不动。 */
+    /* 顺时针（yaw_deg < 0）按角度比例少转；逆时针不动。 */
     if (yaw_deg < 0.0f)
     {
-        s_turn_trim_deg += CAR_PID_TURN_CW_EXTRA_DEG;
+        s_turn_trim_deg += CAR_PID_TURN_CW_EXTRA_DEG * trim_scale;
     }
 
     /* Nav 传进来的单次额外修正：正值多转，负值少转。 */
     if (extra_more_deg != 0.0f)
     {
-        s_turn_trim_deg += (yaw_deg > 0.0f) ? extra_more_deg : (-extra_more_deg);
+        s_turn_trim_deg += ((yaw_deg > 0.0f) ? extra_more_deg : (-extra_more_deg)) * trim_scale;
     }
 #else
     (void)extra_more_deg;
