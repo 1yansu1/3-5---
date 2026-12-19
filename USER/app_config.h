@@ -39,6 +39,13 @@
        三个放完后自动按同顺序回收；ALL DONE 后 K1 从第一个重来
    0 = 原来的 A* 导航流程（下面的代码保留，不删）。 */
 #define GRAB_PLACE_TEST_ENABLE  0
+
+/* ===== 原料区抓取 / 放置单项测试 =====
+   1 = 关闭 A* 导航全图：上电后在原料区，按 K1 执行一轮原料区抓取
+       （视觉对位 + 三段抓取 + 抓完回正）；抓完后再按 K1 直接执行
+       放置 + 回收动作表（不做三圆视觉对位）；全部完成后再按 K1 重新抓。
+       动作进行中按 K1 中止并复位。测完改回 0。 */
+#define RAW_GRAB_TEST_ENABLE    0
 #define TEST_GRAB_SKIP_ALIGN   0       /* 0 = 抓取前必须做视觉对位；1 = 调试时才跳过 */
 #define TEST_AFTER_GRAB_AXIS    STEPPER_AXIS_1
 #define TEST_AFTER_GRAB_REVS    (0.0f)    /* 抓完额外回位先关掉；抓取动作表最后已有步进2 -2.0，需要额外转再改 */
@@ -72,7 +79,7 @@
 #define GRAB_STEP1_FREQ_HZ      10000U
 
 /* 上电时三个舵机的初始角 */
-#define GRAB_SERVO1_INIT_DEG    280.0f   /* 1 号舵机上电初始角 243°（PD12） */
+#define GRAB_SERVO1_INIT_DEG    290.0f   /* 1 号舵机上电初始角 290°（PD12） */
 #define GRAB_SERVO2_INIT_DEG    37.0f   /* 2 号舵机上电初始角 37°（PD13） */
 #define GRAB_SERVO3_INIT_DEG    30.0f
 /* 3 号舵机机械零位改到 15 度以后，夹紧动作统一按 15 度执行；
@@ -81,8 +88,8 @@
 
 /* 视觉触发窗口：MaixCAM 目标中心进入这个范围才算到位
    （640x480 画面像素，原点在左上角） */
-#define VISION_TARGET_X         320      /* 目标中心 X：画面正中 */
-#define VISION_TARGET_Y         250      /* 目标中心 Y：画面正中 */
+#define VISION_TARGET_X         320      /* 对位纠正目标 X（与摄像头 MATERIAL_ALIGN_TX 一致） */
+#define VISION_TARGET_Y         260      /* 对位纠正目标 Y（与摄像头 MATERIAL_ALIGN_TY 一致） */
 #define VISION_TOL_X            15       /* X 允许误差 ±15 像素 */
 #define VISION_TOL_Y            10       /* Y 允许误差 ±10 像素 */
 
@@ -106,7 +113,7 @@
 
 /* 1 = 只跑导航全图：到站不调用抓取/放置/扫码，也不等停站时间，直接下一站。
    用来单独验证底盘路线和转弯；机械臂/视觉不参与。测完改回 0。 */
-#define NAV_SKIP_ACTIONS        1
+#define NAV_SKIP_ACTIONS        0
 
 /* 1 = 原料区测试：到原料区先转 180° 再抓，抓完转回 (A+B)/2；
    NAV_SKIP_ACTIONS=1 时也只放行原料区动作，其它动作仍跳过。 */
@@ -116,7 +123,7 @@
 #define RADAR_APP_ENABLE        0
 
 /* 1 = 没接屏幕时，USART1 PA9 每 500ms 打印 IMU 状态；接屏幕前改 0 */
-#define IMU_DEBUG_TXT           1
+#define IMU_DEBUG_TXT           0
 
 
 
@@ -336,7 +343,7 @@
 #define CAR_PID_TURN_CLOSED_TOL_DEG      0.25f   /* 90° 收得更紧，减少最后停位误差 */
 #define CAR_PID_TURN_CLOSED_BIAS_DEG     (0.0f)   /* 不加通用偏置，统一误差用陀螺仪比例校准 */
 #define CAR_PID_TURN_CLOSED_BIAS_BIG_DEG (0.0f)   /* 测试：关闭 180° 少转补偿 */
-#define CAR_PID_TURN_CW_EXTRA_DEG       1.5f    /* 顺时针转弯单独少转一点（负值=多转，正值=少转） */
+#define CAR_PID_TURN_CW_EXTRA_DEG       2.7f    /* 顺时针转弯单独少转一点（负值=多转，正值=少转）；配合 IMU_GYRO_Z_SCALE 一起调 */
 #define CAR_PID_TURN_CLOSED_MAX_ERR_DEG  12.0f   /* 30° 会放行 IMU 跳变，转弯偶发多转；收到 12°，正常编码器偏差仍能修 */
 #define CAR_PID_TURN_CLOSED_RATE_TOL_DPS 4.0f    /* 更低角速度才算停稳 */
 #define CAR_PID_TURN_CLOSED_W_MAX        60.0f   /* 修正时最大差速 mm/s */
@@ -396,16 +403,39 @@
    105 = 每段直线多走 5%。回启停区最后一段不加，免得顶墙。 */
 #define NAV_DIST_GAIN_PCT       100   /* 2026-12-14 整体距离再放长，95 -> 100（栅格名义距离） */
 
-/* 分段距离微调（正值 = 多走，负值 = 少走；只影响指定的那一段） */
-/* 二维码区 -> 原料区：第一段（图上，现场看是向右）少走的毫米数（负值 = 少走） */
-#define NAV_QR_RAW_1ST_MM        (-50)
-/* 二维码区 -> 原料区：第二段（向车头左，现场看是向上）多走的毫米数 */
-#define NAV_QR_RAW_2ND_MM        50
-/* 粗加工区 -> 暂存区：第二段（图上）多走这么多；
-   暂存区 -> 原料区：第一段（图上，同一方向）就少走相同的量，抵消偏移。 */
-#define NAV_ROUGH_STORE_2ND_MM   120
-/* 暂存区 -> 原料区：第二段（图右，现场看是向下）多走的毫米数 */
-#define NAV_STORE_RAW_2ND_MM     50
+/* ===== 直线距离按方向的比例补偿（与路径无关） =====
+   NAV_DIST_GAIN_PCT 对所有直线段统一缩放；下面四个方向再单独微调，
+   0=图右，1=图下，2=图左，3=图上。不管 A* 绕哪条路，每段直线都会生效。 */
+#define NAV_DIR_GAIN_PCT_R      100
+#define NAV_DIR_GAIN_PCT_D      100
+#define NAV_DIR_GAIN_PCT_L      100
+#define NAV_DIR_GAIN_PCT_U      100
+
+/* ===== 停靠点位置补偿（与路径无关） =====
+   每个停靠点相对【栅格中心】的绝对位置偏移，单位 mm：图右为 +x，图下为 +y。
+   原来的分段补偿已换算到这里：不管 A* 从哪条路绕过来，最后都会把车
+   修正到 栅格中心 + (off_x, off_y) 这个物理停靠点。
+   启停区 2 出发时整条路线会再统一叠加 NAV_ZONE2_QR_EXTRA_MM 的 y 偏移。 */
+#define NAV_OFF_QR_X            0
+#define NAV_OFF_QR_Y            0
+#define NAV_OFF_RAW1_X          (-50)
+#define NAV_OFF_RAW1_Y          50
+#define NAV_OFF_ROUGH1_X        (-50)
+#define NAV_OFF_ROUGH1_Y        50
+#define NAV_OFF_STORE1_X        (-120)
+#define NAV_OFF_STORE1_Y        (-70)
+#define NAV_OFF_RAW2_X          (-70)
+#define NAV_OFF_RAW2_Y          50
+#define NAV_OFF_ROUGH2_X        (-70)
+#define NAV_OFF_ROUGH2_Y        50
+#define NAV_OFF_STORE2_X        (-140)
+#define NAV_OFF_STORE2_Y        (-70)
+#define NAV_OFF_HOME_X          (-140)
+#define NAV_OFF_HOME_Y          (-70)
+
+/* 原料区抓完物料后，小车先沿当前车头方向向前再走一小段距离（mm） */
+#define NAV_RAW_AFTER_GRAB_MM      50
+#define NAV_RAW_AFTER_GRAB_SPEED   300
 
 /* 起步先斜走一段（车头方向不变），然后照常走 A* 路线。
    NAV_START_DIAG_SIDE：0 = 车头左前方，1 = 车头右前方。 */
@@ -457,11 +487,10 @@
 /* 下面这两个原来的单点补偿保留为 0，由上面的通用补偿统一处理 */
 #define NAV_ZONE2_FIRST_TRIM_DEG  (0.0f)
 
-/* 启停区 2 出发、斜走转弯后往二维码板那段直行：
-   启停区 1 从（40,7）到二维码（40,25）是 18 格 = 900mm；
-   启停区 2 从（40,40）到二维码（40,25）只有 15 格 = 750mm。
-   这里补 150mm，使启停区 2 这一段和启停区 1 一样都是 900mm。 */
-#define NAV_ZONE2_QR_EXTRA_MM      150     /* 750 + 150 = 900mm，与启停区 1 相同 */
+/* 启停区 2 出发的路线整体相对启停区 1 的 y 偏移：
+   原来是在“启停区2→二维码第一段”补 150mm，现在改成叠加到所有停靠点的
+   目标偏移上（图上方为正 = y 减 150mm），换路时也保持同一个物理位置。 */
+#define NAV_ZONE2_QR_EXTRA_MM      150
 #define NAV_ZONE2_CW_EXTRA_DEG     0.0f    /* 测试：关闭启停区2专属顺时针补偿 */
 
 /* 每个点位默认停多久（ms）。原料区抓取 / 粗加工区对位会等动作完成，
@@ -472,6 +501,9 @@
 /* 终点用步进编码器回正车头时的转弯速度 mm/s */
 #define NAV_HOME_FIX_SPEED      100
 #define NAV_QR_WAIT_MS          4000U   /* 二维码位没扫到时最多等这么久，扫到立刻走 */
+/* 1 = 二维码位等 QR_Task 扫到码（Nav_QrReady）再走；
+   0 = 没装二维码模块时直接放行，使用上电默认任务码 321+123+312+213。 */
+#define NAV_QR_WAIT_ENABLE      1
 
 /*==================== 麦轮混控（原 mecanum.h） ====================*/
 /*===================== 转向的倍率（百分比） =====================*/
@@ -485,10 +517,10 @@
 #define MECANUM_MIX_MAX     900
 
 /*==================== 抓取对位 / 放置对位（原 app_task.c） ====================*/
-#define GRAB_STILL_PX          4       /* 坐标变化小于它算“没动”（像素） */
+#define GRAB_STILL_PX          7       /* 坐标变化小于它算“没动”（像素）；4 太严，识别框抖 5~6px 会永远判成在动 */
 #define GRAB_STILL_MS          300U    /* 连续这么久、且期间有新的摄像头帧，没动 = 物料停稳；转盘是移动一会停一会，只能按静止物料纠正 */
-#define GRAB_STILL_FAST_MS     100U    /* 已经确认停过一次后，后续每步只要 100ms 没动就够；转盘重新转会被 4px 变化判出来 */
-#define GRAB_ALIGN_DEADBAND    3       /* 对准死区（像素）：水平和垂直偏差都 ≤3 才算对准 */
+#define GRAB_STILL_FAST_MS     100U    /* 已经确认停过一次后，后续每步只要 100ms 没动就够；转盘一帧跳 8~10px 仍会被挡住 */
+#define GRAB_ALIGN_DEADBAND    2       /* 对准死区（像素）：水平和垂直偏差都 ≤2（约 0.6mm）才算对准 */
 #define GRAB_ALIGN_MM_PER_PX   0.30f   /* 1 像素约多少毫米：决定每步走多远，实车可微调 */
 #define GRAB_ALIGN_MAX_STEP_MM 40      /* 单次修正最大步长 mm */
 #define GRAB_ALIGN_MIN_STEP_MM 1       /* 单次修正最小步长 mm */
@@ -510,6 +542,7 @@
 #define GRAB_ARRIVE_TOL_SOFT_Y_PX 28
 #define GRAB_SOFT_GRAB_MS         700U /* 在宽松窗口稳定这么久还进不去紧窗口，就按宽松的抓 */
 #define GRAB_GRAB_STILL_PX     12       /* 抓取前停稳判断的抖动容差，识别框本身会跳几个像素 */
+#define GRAB_REF_DWELL_MS      350U     /* 物块连续在紧窗口内这么久（按新帧计时），即使框抖动也判定停稳可抓；转盘转动不会在 ±12px 内停这么久 */
 /* 1 = 对位完成后直接抓第一段，不再等 GO / T / 记录点（和 2-5 物料抓取一样）。
    0 = 原来的流程：发 GO，等摄像头回 T，再等物料回到记录点。 */
 #define GRAB_FIRST_DIRECT       0
@@ -519,7 +552,7 @@
 #define GRAB_AT_REF_STILL       1
 
 /* ---------- 粗加工区放置对位：三个带数字的圆（左=1，中=2，右=3） ---------- */
-#define PLACE_TARGET_X          325     /* 圆环对位目标 x（画面中心） */
+#define PLACE_TARGET_X          300     /* 圆环对位目标 x（与摄像头 RING_ALIGN_TX 一致） */
 #define PLACE_TARGET_Y          229     /* 圆环对位目标 y */
 #define PLACE_TOL_PX            1       /* x/y 对准允许误差，±1 像素内算到位 */
 #define PLACE_TILT_TOL_DEG      1.2f    /* 三圆连线水平角容差，放宽避免一直转 */
@@ -543,8 +576,14 @@
 #define PLACE_STILL_MS          250U    /* 连续 250ms 不动才认为停稳 */
 #define PLACE_TOTAL_TIMEOUT_MS  180000U /* 连续纠正直到对准：总超时只防跑飞 */
 #define PLACE_ALIGN_FALLBACK_MS 12000U  /* 对位超过 12 秒仍未完成：中间圆环有效就直接进入放置，避免卡死不动作 */
-#define PLACE_SERVO_GAP_FAST_MS 450U    /* 3号舵机只转 40~50 度，450ms 就到位 */
-#define PLACE_SERVO_GAP_MS      700U    /* 放置动作每个舵机后等它到位（ms），2号舵机要转180° */
+#define PLACE_SERVO_GAP_FAST_MS 450U    /* 3号舵机动作的基础等待（ms） */
+#define PLACE_SERVO_GAP_MS      700U    /* 1号舵机动作的基础等待（ms） */
+/* 舵机每度额外等待（ms）：按实际转角追加等待时间，保证舵机停稳后才启动下一个电机，
+   避免获取物料时舵机和步进同时动把物料碰掉；转得慢/抖就加大，想快就减小。 */
+#define PLACE_SERVO_DEG_MS      3U
+/* 步进电机动作完成后的稳定等待（ms）：等前一个步进完全停稳再启动下一个电机，
+   避免获取物料时步进1和步进2切换太急同时动/抖动把物料碰掉。 */
+#define PLACE_STEPPER_SETTLE_MS 200U
 #define PLACE_TURN_DIR_INIT     (-1)    /* 倾角为正时先按这个方向转，反了自动翻 */
 #define PLACE_Y_DIR_INIT        (-1)    /* 上下（画面 y）纠正方向：实车反了就改这里 */
 #define PLACE_SERVO2_FIRST_DEG  17.0f   /* 第 2/3 个放置的基准：17° */

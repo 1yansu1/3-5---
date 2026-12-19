@@ -123,6 +123,10 @@ int main(void)
 
     u8 action_count = g_action_count;
 
+#if (!RAW_GRAB_TEST_ENABLE) && (!GRAB_PLACE_TEST_ENABLE) && NAV_DEMO_ENABLE
+    u8 raw_fwd_state = 0U;      /* 原料区抓完后小段前进：0=未启动 1=前进中 */
+#endif
+
     /* ===== 上电初始角和步进速度：统一在文件开头【搬运物料参数】里改 ===== */
     seq.step_freq_hz     = GRAB_STEP_FREQ_HZ;
     seq.servo1_init_deg  = GRAB_SERVO1_INIT_DEG;
@@ -189,6 +193,11 @@ int main(void)
     }
 
     s_qr_ok        = (qr_baud != 0U) ? 1U : 0U;
+    if (s_qr_ok != 0U)
+    {
+        QR_SetMode(QR_MODE_AUTO);   /* 二维码模块设为连续扫描，到二维码位等待扫码 */
+        delay_ms(100U);
+    }
     s_qr_boot_tick = Tick_Get();
     USART1_SendTxt((s_qr_ok != 0U) ? "QR OK" : "QR FAIL");
 
@@ -255,7 +264,120 @@ int main(void)
 
         /* PID 运动状态机：内部按 10ms 一次控制，这里可以每圈都调 */
         CarPID_Task();
-#if GRAB_PLACE_TEST_ENABLE
+#if RAW_GRAB_TEST_ENABLE
+        /* ===== 原料区抓取单项测试：不跑导航，K1 直接抓一轮 ===== */
+        {
+            static u8 s_grab_test_state = 0U;   /* 0=待机 1=抓取中 2=抓完等放置 3=放置中 4=全部完成 */
+
+            QR_Task();
+            WheelX_Task();       /* 底盘步进通信：视觉对位平移、抓完回正都要靠它 */
+            MaixCAM_Task();
+
+            if (s_grab_test_state == 1U)
+            {
+                if (Grab_Task(&seq, actions, action_count) != 0U)
+                {
+                    s_grab_test_state = 2U;
+                }
+            }
+            else if (s_grab_test_state == 3U)
+            {
+                /* 抓完后按 K1 进入这里：不做圆环对位，直接跑放置+回收动作表 */
+                if (Place_RunNoAlignTask(&seq) != 0U)
+                {
+                    Servo_SetAngle(SERVO_1, 68.0f);
+                    Servo_SetAngle(SERVO_3, 90.0f);
+                    s_grab_test_state = 4U;
+                }
+            }
+
+            if (KEY_Scan(0) == WKUP_PRES)
+            {
+                if (s_grab_test_state == 1U)
+                {
+                    /* 抓取过程中按 K1：停车、停步进、清抓取状态 */
+                    CarPID_Stop();
+                    Stepper_Stop(STEPPER_AXIS_1);
+                    Stepper_Stop(STEPPER_AXIS_2);
+                    Grab_Reset();
+                    if (s_ring_mode != 0U)
+                    {
+                        MaixCAM_SendString("RING_OFF\n");
+                        s_ring_mode = 0U;
+                    }
+                    s_grab_test_state = 0U;
+                }
+                else if (s_grab_test_state == 2U)
+                {
+                    /* 抓完按 K1：不做圆环纠正，直接执行放置逻辑 */
+                    MaixCAM_SendString("RING_OFF\n");
+                    s_ring_mode = 0U;
+                    Stepper_Stop(STEPPER_AXIS_1);
+                    Stepper_Stop(STEPPER_AXIS_2);
+                    Place_Reset();
+                    s_grab_test_state = 3U;
+                }
+                else if (s_grab_test_state == 3U)
+                {
+                    /* 放置过程中按 K1：停步进并复位 */
+                    CarPID_Stop();
+                    Stepper_Stop(STEPPER_AXIS_1);
+                    Stepper_Stop(STEPPER_AXIS_2);
+                    Place_Reset();
+                    Grab_Reset();
+                    s_grab_test_state = 0U;
+                }
+                else
+                {
+                    /* 待机 / 全部完成后再按 K1：从头重新抓一轮 */
+                    MaixCAM_SendString("RING_OFF\n");
+                    s_ring_mode = 0U;
+                    /* 按下按键就让摄像头立刻进入 ALL 识别/对位模式，
+                       Grab_Task 下一拍还会发 SET<顺序>、ALL、GO 和 001_OK/002_OK */
+                    MaixCAM_ClearTargetSwitched();
+                    MaixCAM_SendString("ALL\n");
+                    Stepper_Stop(STEPPER_AXIS_1);
+                    Stepper_Stop(STEPPER_AXIS_2);
+                    Place_Reset();
+                    Grab_Reset();
+                    s_grab_test_state = 1U;
+                }
+            }
+
+            if ((Tick_Elapsed(last_ui) >= OLED_PERIOD_MS) &&
+                (CarPID_GetState() != CARPID_RUNNING))
+            {
+                last_ui = Tick_Get();
+                Oled_Show(0U);
+                if (s_grab_test_state == 1U)
+                {
+                    Grab_ShowDebug();
+                }
+                else if (s_grab_test_state == 2U)
+                {
+                    OLED_IIC_ShowString(4, 1, "GRAB DONE K1:GO ");
+                }
+                else if (s_grab_test_state == 3U)
+                {
+                    OLED_IIC_ShowString(4, 1, "PLACE RUN       ");
+                }
+                else if (s_grab_test_state == 4U)
+                {
+                    OLED_IIC_ShowString(4, 1, "ALL DONE K1:GO  ");
+                }
+                else
+                {
+                    OLED_IIC_ShowString(4, 1, "K1: GRAB        ");
+                }
+            }
+
+            IMU_SetStationary(((CarPID_GetState() == CARPID_RUNNING) ||
+                               (s_grab_test_state == 1U) ||
+                               (s_grab_test_state == 3U)) ? 0U : 1U);
+            continue;
+        }
+#endif
+#if (!RAW_GRAB_TEST_ENABLE) && GRAB_PLACE_TEST_ENABLE
         QR_Task();
         MaixCAM_Task();
         (void)Seq_Start;   /* 旧测试路径保留编译引用，避免 unused 警告 */
@@ -411,7 +533,7 @@ int main(void)
 #endif
 
 
-#if !GRAB_PLACE_TEST_ENABLE
+#if (!RAW_GRAB_TEST_ENABLE) && (!GRAB_PLACE_TEST_ENABLE)
 #if NAV_DEMO_ENABLE
         /* ===== A* 导航：启停区 1 出发，K1 启动 / 中止 =====
            原料区抓取、粗加工区三圆对位已接入；扫码收到即刻放行，
@@ -482,15 +604,15 @@ int main(void)
 
                     if (Nav_ActionIsStore() == 0U)
                     {
-                        /* 粗加工区：放完+回收完，1 号舵机回 70 度、3 号舵机到 90 度再走 */
-                        Servo_SetAngle(SERVO_1, 70.0f);
+                        /* 粗加工区：放完+回收完，1 号舵机回 68 度、3 号舵机到 90 度再走 */
+                        Servo_SetAngle(SERVO_1, 68.0f);
                         Servo_SetAngle(SERVO_3, 90.0f);
                     }
                     else
                     {
-                        /* 暂存区：把机械臂摆回抓取前姿态（1 号 70、3 号 90、
+                        /* 暂存区：把机械臂摆回抓取前姿态（1 号 68、3 号 90、
                            2 号上电角），第二次到原料区就能跳过初始化直接对位 */
-                        Servo_SetAngle(SERVO_1, 70.0f);
+                        Servo_SetAngle(SERVO_1, 68.0f);
                         Servo_SetAngle(SERVO_3, 90.0f);
                         Servo_SetAngle(SERVO_2, GRAB_SERVO2_INIT_DEG);
                         s_servo2_deg       = GRAB_SERVO2_INIT_DEG;
@@ -507,7 +629,11 @@ int main(void)
             }
             else if (Nav_ActionIsQr() != 0U)
             {
-                /* 二维码位：等 QR_Task 扫到后 Nav_QrReady() 放行，不启动抓取 */
+                /* 二维码位：装了模块就等 QR_Task 扫到后 Nav_QrReady() 放行；
+                   没装模块（NAV_QR_WAIT_ENABLE=0）直接放行，用默认任务码 */
+#if (NAV_QR_WAIT_ENABLE == 0)
+                Nav_QrReady();
+#endif
             }
 #if (RAW_MID_TURN_TEST != 0)
             else if (Nav_ActionIsRaw() != 0U)
@@ -520,9 +646,42 @@ int main(void)
                 }
             }
 #endif
-            else if (Grab_Task(&seq, actions, action_count) != 0U)
+            else
             {
-                Nav_ActionDone();
+                if (raw_fwd_state == 0U)
+                {
+                    if (Grab_Task(&seq, actions, action_count) != 0U)
+                    {
+                        /* 抓取结束：通知摄像头停止识别并关闭补光灯 */
+                        MaixCAM_SendString("RING_OFF\n");
+                        s_ring_mode = 0U;
+                        if (NAV_RAW_AFTER_GRAB_MM != 0)
+                        {
+                            if (CarPID_DriveDistance((s32)NAV_RAW_AFTER_GRAB_MM,
+                                                     (s16)NAV_RAW_AFTER_GRAB_SPEED) != 0U)
+                            {
+                                raw_fwd_state = 1U;
+                            }
+                            else
+                            {
+                                Nav_ActionDone();
+                            }
+                        }
+                        else
+                        {
+                            Nav_ActionDone();
+                        }
+                    }
+                }
+                else
+                {
+                    /* 抓完后的小段前进走完，再交给导航继续下一站 */
+                    if (CarPID_GetState() != CARPID_RUNNING)
+                    {
+                        raw_fwd_state = 0U;
+                        Nav_ActionDone();
+                    }
+                }
             }
         }
 
@@ -538,6 +697,7 @@ int main(void)
                 Grab_Reset();
                 Place_Reset();
                 s_place_round = 0U;
+                raw_fwd_state = 0U;
                 Nav_SelectZone(NAV_ZONE_2);   /* PE1：从启停区 2 出发 */
                 Nav_Start();
             }
@@ -549,15 +709,14 @@ int main(void)
             if (Nav_IsRunning() != 0U)
             {
                 Nav_Stop();
+                raw_fwd_state = 0U;
                 Stepper_Stop(STEPPER_AXIS_1);
                 Stepper_Stop(STEPPER_AXIS_2);
                 Place_Reset();
                 Grab_Reset();
-                if (s_ring_mode != 0U)
-                {
-                    MaixCAM_SendString("RING_OFF\n");
-                    s_ring_mode = 0U;
-                }
+                /* 中止时不论之前在做什么识别，都让摄像头停识别并关灯 */
+                MaixCAM_SendString("RING_OFF\n");
+                s_ring_mode = 0U;
             }
             else if ((CarPID_YawReady() != 0U) &&
                      (IMU_IsCalibrating() == 0U) &&
@@ -566,6 +725,7 @@ int main(void)
                 Grab_Reset();   /* 新的一轮：抓取流程从头开始，顺序用第一批 */
                 Place_Reset();  /* 对位状态也从头开始 */
                 s_place_round = 0U;
+                raw_fwd_state = 0U;
                 Nav_SelectZone(NAV_ZONE_1);   /* K1：从启停区 1 出发 */
                 Nav_Start();
             }

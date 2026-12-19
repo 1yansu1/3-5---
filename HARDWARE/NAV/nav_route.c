@@ -47,29 +47,26 @@ typedef struct
     s16 heading;    /* 停稳后车头朝向（场地角 0/90/180/270） */
     u8  action;     /* NavAct_t，决定到站后等哪类动作 */
     u16 pause_ms;   /* 停多久 */
-    s16 extra_mm;   /* 最后一段再多走这么多 mm（非整格用） */
-    s16 extra_r_mm; /* 最后一段是向右时用的额外距离（和上面分开） */
-    s16 extra_l_mm; /* 最后一段是向左时再额外补的距离（原料区那段用） */
-    s16 extra_first_mm; /* 第一段额外距离（竖弯前那段） */
+    s16 off_x_mm;   /* 停靠点相对栅格中心的绝对位置偏移：图右为正 */
+    s16 off_y_mm;   /* 图下为正 */
 } NavStop_t;
 
 /* 初赛第一批 + 第二批的完整流程（启停区 1 出发，最后回启停区 1）。
-   栅格坐标 = 50mm/格，中心 (cx*50+25, cy*50+25)。 */
+   栅格坐标 = 50mm/格，中心 (cx*50+25, cy*50+25)。
+   off_x/off_y = 停靠点相对栅格中心的绝对位置偏移（与路径无关，数值在 app_config.h）。 */
 static NavStop_t s_route[] =
 {
-    /* cx  cy  heading  action                 pause                extra_mm extra_r extra_l extra_first
-       所有站统一按 50mm/格 × NAV_DIST_GAIN_PCT 走；个别分段微调用 extra_*，
-       数值集中在 app_config.h 的 NAV_QR_RAW_1ST_MM / NAV_QR_RAW_2ND_MM / NAV_ROUGH_STORE_2ND_MM / NAV_STORE_RAW_2ND_MM。 */
-    { 40U, 25U,   0U,   NAV_ACT_QR,           1000U,               0, 0, 0, 0},  /* 二维码板前 */
-    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, 0, 0, NAV_QR_RAW_2ND_MM, NAV_QR_RAW_1ST_MM},  /* 原料区：第一段（上/现场向右）少走，第二段（左/现场向上）多走 */
-    { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS, 0, 0, 0, 0},  /* 粗加工区 */
-    { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                  0, 0, 0, 0},  /* 原地取 */
-    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, NAV_ROUGH_STORE_2ND_MM, 0, 0, 70},  /* 暂存区：第二段（上/现场向右）多走，第一段仍补 70 */
-    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, 0, NAV_STORE_RAW_2ND_MM, 0, -NAV_ROUGH_STORE_2ND_MM},  /* 第二批原料区：第一段（上/现场向右）少走，第二段（右/现场向下）多走 */
-    { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS, 0, 0, 0, 0},
-    { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                  0, 0, 0, 0},
-    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, NAV_ROUGH_STORE_2ND_MM, 0, 0, 70},  /* 第二批暂存区：同上 */
-    { 44U,  3U, 180U,   NAV_ACT_HOME,         NAV_HOME_PAUSE_MS,   0, 0, 0, 0}   /* 回启停区 1 */
+    /* cx  cy  heading  action                 pause                off_x             off_y */
+    { 40U, 25U,   0U,   NAV_ACT_QR,           1000U,               NAV_OFF_QR_X,     NAV_OFF_QR_Y},     /* 二维码板前 */
+    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, NAV_OFF_RAW1_X,   NAV_OFF_RAW1_Y},   /* 原料区 */
+    { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS, NAV_OFF_ROUGH1_X, NAV_OFF_ROUGH1_Y}, /* 粗加工区 */
+    { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                  NAV_OFF_ROUGH1_X, NAV_OFF_ROUGH1_Y}, /* 原地取 */
+    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, NAV_OFF_STORE1_X, NAV_OFF_STORE1_Y}, /* 暂存区 */
+    { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, NAV_OFF_RAW2_X,   NAV_OFF_RAW2_Y},   /* 第二批原料区 */
+    { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS, NAV_OFF_ROUGH2_X, NAV_OFF_ROUGH2_Y}, /* 第二批粗加工区 */
+    { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                  NAV_OFF_ROUGH2_X, NAV_OFF_ROUGH2_Y}, /* 原地取 */
+    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, NAV_OFF_STORE2_X, NAV_OFF_STORE2_Y}, /* 第二批暂存区 */
+    { 44U,  3U, 180U,   NAV_ACT_HOME,         NAV_HOME_PAUSE_MS,   NAV_OFF_HOME_X,   NAV_OFF_HOME_Y}    /* 回启停区 1 */
 };
 
 #define NAV_STOP_COUNT  (sizeof(s_route) / sizeof(s_route[0]))
@@ -85,6 +82,7 @@ typedef struct
     u16 steps;      /* 走几个 50mm */
     u8  ex;         /* 走完之后的栅格 */
     u8  ey;
+    s16 adj_mm;     /* 这一段的额外长度（停靠点绝对偏移投影到本段方向，可正可负） */
 } NavRun_t;
 
 #define NAV_MAX_RUNS    64U
@@ -92,6 +90,14 @@ typedef struct
 static NavRun_t s_runs[NAV_MAX_RUNS];
 static u8 s_run_count;
 static u8 s_run_idx;
+static s16 s_off_x_mm = 0;   /* 当前实际位置相对当前栅格中心的偏移（图右为正） */
+static s16 s_off_y_mm = 0;   /* 图下为正 */
+
+static const u8 s_dir_gain_pct[4] =
+{
+    NAV_DIR_GAIN_PCT_R, NAV_DIR_GAIN_PCT_D, NAV_DIR_GAIN_PCT_L, NAV_DIR_GAIN_PCT_U
+};
+
 #if (NAV_USE_STRAFE != 0)
 static u8 s_run_delta;   /* 0 前 / 1 右横移 / 2 后 / 3 左横移 */
 #endif
@@ -327,6 +333,7 @@ static u8 Nav_BuildRuns(void)
         s_runs[count].steps = steps;
         s_runs[count].ex    = Nav_GetPathX((u16)(j - 1U));
         s_runs[count].ey    = Nav_GetPathY((u16)(j - 1U));
+        s_runs[count].adj_mm = 0;
         count++;
 
         i = (u16)(j - 1U);
@@ -334,6 +341,59 @@ static u8 Nav_BuildRuns(void)
 
     s_run_count = count;
     return 1U;
+}
+
+/* 把停靠点的绝对位置偏移投影到当前 A* 路径上（与路径方向无关）：
+   取路径里最后一段水平段和最后一段竖直段，分别补 x / y 方向的偏差。
+   这样不管有没有障碍绕路，最终都停到 栅格中心 + 停靠点偏移 的物理位置。 */
+static void Nav_ApplyStopOffset(const NavStop_t *stop)
+{
+    u8  i;
+    u8  h_idx = 0xFFU;
+    u8  v_idx = 0xFFU;
+    s16 tx;
+    s16 ty;
+    s32 dx;
+    s32 dy;
+    s16 adj;
+
+    for (i = 0U; i < s_run_count; i++)
+    {
+        s_runs[i].adj_mm = 0;
+        if ((s_runs[i].dir == 0U) || (s_runs[i].dir == 2U))
+        {
+            h_idx = i;
+        }
+        else
+        {
+            v_idx = i;
+        }
+    }
+
+    tx = stop->off_x_mm;
+    ty = stop->off_y_mm;
+    if (s_start_idx == 1U)
+    {
+        /* 启停区 2 整条路线相对启停区 1 的 y 偏移（图上方 = y 减小） */
+        ty = (s16)(ty - (s16)NAV_ZONE2_QR_EXTRA_MM);
+    }
+
+    dx = (s32)tx - (s32)s_off_x_mm;
+    dy = (s32)ty - (s32)s_off_y_mm;
+
+    if (h_idx != 0xFFU)
+    {
+        adj = (s16)((s_runs[h_idx].dir == 0U) ? dx : -dx);
+        s_runs[h_idx].adj_mm = adj;
+        s_off_x_mm = tx;
+    }
+
+    if (v_idx != 0xFFU)
+    {
+        adj = (s16)((s_runs[v_idx].dir == 1U) ? dy : -dy);
+        s_runs[v_idx].adj_mm = adj;
+        s_off_y_mm = ty;
+    }
 }
 
 /* 场地朝向（0=图右，90=图下，180=图左，270=图上，顺时针为正）
@@ -489,6 +549,8 @@ void Nav_Start(void)
     s_stop_idx       = 0U;
     s_run_idx        = 0U;
     s_run_count      = 0U;
+    s_off_x_mm       = 0;
+    s_off_y_mm       = 0;
     s_pending_heading = 0U;
     s_after_turn     = 0U;
     s_turn_speed_use = (s16)NAV_TURN_SPEED;
@@ -718,6 +780,7 @@ void Nav_Task(void)
             }
             else
             {
+                Nav_ApplyStopOffset(stop);
                 s_run_idx = 0U;
                 Nav_SetState(NAV_ST_TURN_RUN);
             }
@@ -872,25 +935,18 @@ void Nav_Task(void)
                 /* 所有直线段统一按 50mm/格 × 增益，回启停区也一样 */
                 dist = (u16)(((u32)dist * NAV_DIST_GAIN_PCT) / 100U);
 
-                /* 最后一段可以再多走一点（用于 869 这种非整格距离） */
-                if ((u8)(s_run_idx + 1U) >= s_run_count)
+                /* 按世界方向的比例补偿（与路径无关） */
+                if (s_runs[s_run_idx].dir < 4U)
                 {
-                    dist = (u16)((s16)dist + ((s_runs[s_run_idx].dir == 0U) ? stop->extra_r_mm : stop->extra_mm));
-                    if (s_runs[s_run_idx].dir == 2U)
-                    {
-                        /* 最后一段向左：再补一段，原料区停得不够靠左 */
-                        dist = (u16)((s16)dist + stop->extra_l_mm);
-                    }
-                }
-                else if (s_run_idx == 0U)
-                {
-                    dist = (u16)((s16)dist + stop->extra_first_mm);
+                    dist = (u16)(((u32)dist * s_dir_gain_pct[s_runs[s_run_idx].dir]) / 100U);
                 }
 
-                /* 启停区 2 的第一段（去二维码）：按现场实测补一段距离 */
-                if ((s_start_idx == 1U) && (s_stop_idx == 0U) && (s_run_idx == 0U))
+                /* 停靠点绝对偏移投影到本段：任何绕路路径最终都停到同一物理点 */
                 {
-                    dist = (u16)((s16)dist + (s16)NAV_ZONE2_QR_EXTRA_MM);
+                    s32 dist_s = (s32)dist + (s32)s_runs[s_run_idx].adj_mm;
+                    if (dist_s < 1) { dist_s = 1; }
+                    if (dist_s > 65000) { dist_s = 65000; }
+                    dist = (u16)dist_s;
                 }
 
 #if (NAV_USE_STRAFE != 0)

@@ -58,6 +58,7 @@ void Grab_ShowDebug(void);
 void Place_Reset(void);
 u8   Place_TurnBack(void);
 u8   Place_Task(const SeqParams_t *p);
+u8   Place_RunNoAlignTask(const SeqParams_t *p);
 u8   Seq_Start(void);
 void Seq_Task(void);
 u8   KeySeq_Task(const SeqParams_t *p, const SeqAction_t *actions, u8 count);

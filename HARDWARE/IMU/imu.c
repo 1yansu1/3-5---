@@ -142,7 +142,7 @@ static u32   s_uart_bit_cycles = 0U;
 #define IMU_GYRO_Z_SIGN             1.0f
 /* Raw gyro sensitivity calibration: nominal 2000/32767 can be a few % off;
    0.955 makes a physical 90 deg read 90 deg. Smaller = car turns more. */
-#define IMU_GYRO_Z_SCALE            0.990f
+#define IMU_GYRO_Z_SCALE            0.985f
 static u8    s_gyro_have_last = 0U;
 static u32   s_gyro_last_ms = 0U;
 static u8    s_gyro_calib_done = 0U;

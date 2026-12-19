@@ -14,7 +14,7 @@
   *          SET 下发本批顺序，步进 1 回原点、舵机 1 到 70°；
   *          等机械臂稳定后发 ALL，视觉对位（只平移、不转车头）；
   *          发 GO，等 T<数字> 和新坐标回到对位点并停稳；
-  *          分段执行 actions[] 第 3~13、14~24、25~36 条，
+  *          分段执行 actions[]（2 号舵机两条已注释），
   *          段间用 001_OK / 002_OK 让摄像头切换目标；
   *          抓完把车头转回抓取前的角度；
   *     4) 粗加工区：发 RING，Place_Task 用三个圆的框中心对位 ——
@@ -1092,9 +1092,9 @@ u8 KeySeq_Task(const SeqParams_t *p,
    2) 等物料停稳，按视觉坐标小幅挪车对位（只在物料静止时动）：
         物料偏上 -> 向右平移，偏下 -> 向左平移
         物料偏左 -> 后退，    偏右 -> 前进
-   3) 对好位后自动执行第 3~13 条，然后发 "001_OK"
-   4) 等摄像头切到第 2 个目标，执行第 14~24 条，发 "002_OK"
-   5) 等第 3 个目标，执行第 25~36 条，结束
+   3) 对好位后自动执行第一段，然后发 "001_OK"
+   4) 等摄像头切到第 2 个目标，执行第二段，发 "002_OK"
+   5) 等第 3 个目标，执行第三段（含收尾动作），结束
    抓取期间 K1 由主循环处理，按一下立刻停车退出。 */
 
 /* 抓取/放置的可调参数都在 USER/app_config.h（GRAB_ / PLACE_ 开头）。 */
@@ -1197,6 +1197,11 @@ static u8  s_grab_ref_ok;       /* 1 = 触发点有效 */
 static u8  s_soft_active;      /* 1 = 目标在宽松窗口里，开始计时 */
 static u32 s_soft_tick;
 static u8  s_grab_dbg_state; /* 0=无目标 1=不在窗口 2=等停稳 3=停稳通过，仅调试 */
+static u8  s_ref_in_active;    /* 1 = 物块已在紧窗口内，开始持续计时 */
+static u32 s_ref_in_tick;
+static u32 s_ref_in_frames;    /* 紧窗口计时最后处理的摄像头帧号 */
+static u8  s_ref_lost_active;  /* 1 = 正在等漏检宽限计时 */
+static u32 s_ref_lost_tick;
 
 static u8  s_place_started;    /* 0 = 刚到放置点，还没初始化 */
 u8  s_ring_mode;        /* 1 = 已让摄像头进入找圆模式（只在粗加工区用） */
@@ -1297,6 +1302,11 @@ void Grab_Reset(void)
     s_grab_dbg_state  = 0U;
     s_soft_active     = 0U;
     s_soft_tick       = 0U;
+    s_ref_in_active   = 0U;
+    s_ref_in_tick     = 0U;
+    s_ref_in_frames   = 0U;
+    s_ref_lost_active = 0U;
+    s_ref_lost_tick   = 0U;
     s_align_have_prev = 0U;
     s_arm_settle_tick = 0U;
     s_grab_yaw        = 0.0f;
@@ -1423,17 +1433,6 @@ static u8 Grab_AlignTask(void)
 
     MaixCAM_GetCoord(&x, &y);
 
-    /* 第一步前按 GRAB_ALIGN_START_STILL_MS 确认转盘停住；
-       之后每次挪完车只查最新一帧有没有超过 4 像素的跳动，
-       转盘一旦重新转起来一帧就会跳 8~10 像素，直接被挡回去。 */
-    if (Grab_StillMs(x, y, (s_align_moves == 0U) ? GRAB_ALIGN_START_STILL_MS : 0U) == 0U)
-    {
-        return 0U;                  /* 物料还在动，等它停 */
-    }
-
-    s_align_last_x = x;
-    s_align_last_y = y;
-
     ex = (s32)x - (s32)VISION_TARGET_X;
     ey = (s32)y - (s32)VISION_TARGET_Y;
 
@@ -1443,15 +1442,36 @@ static u8 Grab_AlignTask(void)
         err = Demo_Abs(ey);
     }
 
-    s_align_have_last = 1U;
-    s_align_last_err  = err;
-    s_align_last_tick = Tick_Get();
-
+    /* 已经在死区附近：用抓取那套宽松停稳判据（12px/100ms）。
+       识别框本身会抖几个像素，如果还按 4px 的“转盘检测”阈值，
+       明明对在中心也会被一直判成“还在动”，永远不抓。 */
     if (err <= GRAB_ALIGN_DEADBAND)
     {
+        if (Grab_Still(x, y) == 0U)
+        {
+            return 0U;              /* 中心附近等它停稳 */
+        }
+        s_align_last_x    = x;
+        s_align_last_y    = y;
+        s_align_have_last = 1U;
+        s_align_last_err  = err;
+        s_align_last_tick = Tick_Get();
         Grab_RefSet(x, y);          /* 对准点就是之后的抓取触发点 */
         return 1U;                  /* 对准了 */
     }
+
+    /* 离中心还远：先确认转盘停住再动车。阈值 7px，
+       转盘重新转起来一帧跳 8~10 像素仍然能挡住。 */
+    if (Grab_StillMs(x, y, (s_align_moves == 0U) ? GRAB_ALIGN_START_STILL_MS : 0U) == 0U)
+    {
+        return 0U;                  /* 物料还在动，等它停 */
+    }
+
+    s_align_last_x = x;
+    s_align_last_y = y;
+    s_align_have_last = 1U;
+    s_align_last_err  = err;
+    s_align_last_tick = Tick_Get();
 
     if (s_align_moves >= GRAB_ALIGN_MAX_MOVES)
     {
@@ -1485,8 +1505,9 @@ static u8 Grab_AlignTask(void)
         }
     }
 
-    /* 误差没变小（步子迈大了 / 过冲），增益减半 */
-    if ((s_align_have_prev != 0U) && (err >= s_align_prev_err))
+    /* 误差明显变大（步子迈大了 / 过冲）才把增益减半；
+       识别框抖动 1px 或误差持平不能减增益，否则几次就掉到 25% 越走越慢。 */
+    if ((s_align_have_prev != 0U) && (err > (s_align_prev_err + 1)))
     {
         s_align_gain = (u8)(s_align_gain / 2U);
         if (s_align_gain < 25U)
@@ -1557,15 +1578,30 @@ static u8 Grab_AtRefPoint(void)
     u8  in_tight = 1U;
     u8  in_soft  = 1U;
     u8  still_ok;
+    u32 frames;
 
     s_grab_dbg_state = 0U;
 
     if (MaixCAM_HasTarget() == 0U)
     {
-        s_still_init  = 0U;
-        s_soft_active = 0U;
+        /* 偶发漏检不要立刻清掉停稳/计时状态：模型某帧没认出来很常见，
+           连续丢超过 300ms 才彻底复位，避免每漏一帧就重新等 100ms */
+        if (s_ref_lost_active == 0U)
+        {
+            s_ref_lost_active = 1U;
+            s_ref_lost_tick   = Tick_Get();
+            s_ref_in_frames   = MaixCAM_FrameCount();
+        }
+        else if (Tick_Elapsed(s_ref_lost_tick) >= 300U)
+        {
+            s_still_init    = 0U;
+            s_soft_active   = 0U;
+            s_ref_in_active = 0U;
+        }
         return 0U;
     }
+    s_ref_lost_active = 0U;
+    frames = MaixCAM_FrameCount();
 
     MaixCAM_GetCoord(&x, &y);
 
@@ -1589,7 +1625,39 @@ static u8 Grab_AtRefPoint(void)
         s_grab_dbg_state = 1U;      /* 宽松窗口都进不去：物料还没转到停料点 */
         s_still_init     = 0U;
         s_soft_active    = 0U;
+        s_ref_in_active  = 0U;
+        s_ref_in_frames  = frames;
         return 0U;
+    }
+
+    /* 紧窗口内持续 GRAB_REF_DWELL_MS：识别框轻微抖动会让 Grab_Still 反复
+       被打断（明明一直在识别范围内却不抓），只要每个新帧都还在紧窗口内
+       够久就按停稳抓。转盘转动的物块在 ±12px 窗口里停不了这么久。 */
+    if (s_grab_ref_ok != 0U)
+    {
+        if (frames != s_ref_in_frames)
+        {
+            s_ref_in_frames = frames;
+            if (in_tight != 0U)
+            {
+                if (s_ref_in_active == 0U)
+                {
+                    s_ref_in_active = 1U;
+                    s_ref_in_tick   = Tick_Get();
+                }
+                else if (Tick_Elapsed(s_ref_in_tick) >= GRAB_REF_DWELL_MS)
+                {
+                    s_ref_in_active  = 0U;
+                    s_soft_active    = 0U;
+                    s_grab_dbg_state = 3U;
+                    return 1U;
+                }
+            }
+            else
+            {
+                s_ref_in_active = 0U;
+            }
+        }
     }
 
 #if GRAB_AT_REF_STILL
@@ -1790,7 +1858,7 @@ u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
     switch (s_grab_state)
     {
         case GRAB_IDLE:
-            if (count < 38U)
+            if (count < 36U)
             {
                 s_grab_state = GRAB_DONE;
                 break;
@@ -1893,7 +1961,7 @@ u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
             {
                 s_grab_busy       = 0U;
                 s_grab_idx        = 4U;
-                s_grab_end        = 14U;
+                s_grab_end        = 13U;
                 s_arm_settle_tick = Tick_Get();
                 s_grab_state      = GRAB_ARM_SETTLE;  /* 等机械臂彻底转到位再对位 */
             }
@@ -1906,7 +1974,7 @@ u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
                 {
                     /* 测试模式：不做三圆物料对位，直接开始第一段抓取 */
                     s_grab_idx   = 4U;
-                    s_grab_end   = 14U;
+                    s_grab_end   = 13U;
                     s_grab_state = GRAB_RUN;
                 }
                 else
@@ -1966,7 +2034,7 @@ u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
                 s_align_moves   = 0U;
                 s_switch_armed  = 0U;
                 s_grab_idx      = 4U;
-                s_grab_end      = 14U;
+                s_grab_end      = 13U;
                 s_still_init    = 0U;
                 s_grab_state    = GRAB_RUN;
 #else
@@ -2005,14 +2073,14 @@ u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
                     if (s_grab_seg == 0U)
                     {
                         s_grab_seg = 1U;
-                        s_grab_idx = 15U;
-                        s_grab_end = 25U;
+                        s_grab_idx = 14U;
+                        s_grab_end = 23U;
                     }
                     else if (s_grab_seg == 1U)
                     {
                         s_grab_seg = 2U;
-                        s_grab_idx = 26U;
-                        s_grab_end = 37U;
+                        s_grab_idx = 24U;
+                        s_grab_end = 35U;
                     }
                     else
                     {
@@ -2091,8 +2159,11 @@ u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
                    T 是摄像头切完目标才回的，
                    这之后收到的坐标行一定属于新目标，
                    不会拿上一个物块的旧坐标直接开抓 */
-                s_switch_armed  = 1U;
-                s_switch_frames = MaixCAM_FrameCount();
+                s_switch_armed    = 1U;
+                s_switch_frames   = MaixCAM_FrameCount();
+                s_ref_in_active   = 0U;
+                s_ref_in_frames   = MaixCAM_FrameCount();
+                s_ref_lost_active = 0U;
                 break;
             }
 
@@ -2112,22 +2183,24 @@ u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
             if (s_grab_seg == 0U)
             {
                 s_grab_idx = 4U;
-                s_grab_end = 14U;
+                s_grab_end = 13U;
             }
             else if (s_grab_seg == 1U)
             {
-                s_grab_idx = 15U;
-                s_grab_end = 25U;
+                s_grab_idx = 14U;
+                s_grab_end = 23U;
             }
             else
             {
-                s_grab_idx = 26U;
-                s_grab_end = 37U;
+                s_grab_idx = 24U;
+                s_grab_end = 35U;
             }
 
             s_still_init    = 0U;
             s_align_moves   = 0U;
             s_align_started = 0U;
+            s_ref_in_active = 0U;
+            s_ref_lost_active = 0U;
             s_grab_state    = GRAB_RUN;   /* 只在第一次抓取前对位，后面不再挪车 */
             break;
 
@@ -2338,45 +2411,47 @@ static void Place_SendDebug(float ang, s32 yerr, s32 xerr, u8 mv)
 
 /* ===== 抓取动作表：Grab_Task 分段执行，后面继续加行就行 =====
    格式：{ 动作类型, 数值 }；舵机填角度，步进填圈数（负值=反转）。
-   第 1~4 条在抓取前执行；第 5~15、16~26、27~38 条分三段执行。 */
+   2 号舵机已拆掉：原第 15、26 条（2 号舵机 +90°）已注释掉。
+   第 1~4 条在抓取前执行；第 5~14、16~25、27~38 条分三段执行
+   （对应数组下标 4~13、14~23、24~35）。 */
 SeqAction_t actions[] =
 {
     { ACT_STEPPER1, +1.6f },   /* 第 1 条：步进电机 1 正转 1.6 圈（初始化，只跑一次） */
-    { ACT_STEPPER2, +1.2f },   /* 第 2 条：步进电机 2 正转 1.2 圈（抓取前，先于 1 号舵机） */
+    { ACT_STEPPER2, +0.8f },   /* 第 2 条：步进电机 2 正转 0.4 圈（抓取前，先于 1 号舵机） */
     { ACT_SERVO3,   100.0f },   /* 第 3 条：3 号舵机 -> 100°（抓取前，先于 1 号舵机） */
-    { ACT_SERVO1,   70.0f },   /* 第 4 条：1 号舵机 -> 70° */
+    { ACT_SERVO1,   68.0f },   /* 第 4 条：1 号舵机 -> 68° */
     { ACT_STEPPER1, -1.0f },   /* 第 5 条：步进电机 1 反转 1.0 圈（视觉到位后自动跑 5～15） */
     { ACT_SERVO3,   0.0f },    /* 第 6 条：3 号舵机 -> 0°（跟随第 5 条自动执行） */
     { ACT_STEPPER1, +1.0f },   /* 第 7 条：电机 1 回升到下降前（抵消第 5 条） */
-    { ACT_SERVO1,   242.0f },  /* 第 8 条：1 号舵机 -> 242° */
-    { ACT_STEPPER2, -1.6f },   /* 第 9 条：步进电机 2 反转 1.6 圈 */
+    { ACT_SERVO1,   298.0f },  /* 第 8 条：1 号舵机 -> 298° */
+    { ACT_STEPPER2, -2.0f },   /* 第 9 条：步进电机 2 反转 2.0 圈 */
     { ACT_STEPPER1, -1.0f },   /* 第 10 条：步进电机 1 反转 1.0 圈 */
-    { ACT_SERVO3,   50.0f },   /* 第 11 条：3 号舵机 -> 50° */
+    { ACT_SERVO3,   55.0f },   /* 第 11 条：3 号舵机 -> 55° */
     { ACT_STEPPER1, +1.0f },   /* 第 12 条：电机 1 回升到第 10 条下降前 */
-    { ACT_STEPPER2, +1.6f },   /* 第 13 条：电机 2 回到原来的角度（抵消第 9 条的 -1.6） */
-    { ACT_SERVO1,   70.0f },   /* 第 14 条：1 号舵机 -> 70° */
-    { ACT_SERVO2_REL, +90.0f },/* 第 15 条：2 号舵机 +90°（跑完发 001_OK，等第 2 个目标） */
+    { ACT_STEPPER2, +2.0f },   /* 第 13 条：电机 2 回到原来的角度（抵消第 9 条的 -2.0） */
+    { ACT_SERVO1,   68.0f },   /* 第 14 条：1 号舵机 -> 68° */
+//    { ACT_SERVO2_REL, +90.0f },/* 第 15 条：2 号舵机 +90°（跑完发 001_OK，等第 2 个目标） */
     { ACT_STEPPER1, -1.0f },   /* 第 16 条：步进电机 1 反转 1.0 圈 */
     { ACT_SERVO3,   0.0f },    /* 第 17 条：3 号舵机 -> 0° */
     { ACT_STEPPER1, +1.0f },   /* 第 18 条：电机 1 回升 +1.0 圈（抵消第 16 条） */
-    { ACT_SERVO1,   242.0f },  /* 第 19 条：1 号舵机 -> 242° */
-    { ACT_STEPPER2, -1.6f },   /* 第 20 条：步进电机 2 反转 1.6 圈 */
+    { ACT_SERVO1,   265.0f },  /* 第 19 条：1 号舵机 -> 265° */
+    { ACT_STEPPER2, -1.8f },   /* 第 20 条：步进电机 2 反转 1.8 圈 */
     { ACT_STEPPER1, -1.0f },   /* 第 21 条：步进电机 1 反转 1.0 圈 */
-    { ACT_SERVO3,   50.0f },   /* 第 22 条：3 号舵机 -> 50° */
+    { ACT_SERVO3,   55.0f },   /* 第 22 条：3 号舵机 -> 55° */
     { ACT_STEPPER1, +1.0f },   /* 第 23 条：电机 1 回升到第 21 条下降前 */
-    { ACT_STEPPER2, +1.6f },   /* 第 24 条：电机 2 回到原来的角度 */
-    { ACT_SERVO1,   70.0f },   /* 第 25 条：1 号舵机 -> 70° */
-    { ACT_SERVO2_REL, +90.0f },/* 第 26 条：2 号舵机 +90°（跑完发 002_OK，等第 3 个目标） */
+    { ACT_STEPPER2, +1.8f },   /* 第 24 条：电机 2 回到原来的角度 */
+    { ACT_SERVO1,   68.0f },   /* 第 25 条：1 号舵机 -> 68° */
+//    { ACT_SERVO2_REL, +90.0f },/* 第 26 条：2 号舵机 +90°（跑完发 002_OK，等第 3 个目标） */
     { ACT_STEPPER1, -1.0f },   /* 第 27 条：步进电机 1 反转 1.0 圈（第 3 个目标到位后） */
     { ACT_SERVO3,   0.0f },    /* 第 28 条：3 号舵机 -> 0°（之后重复第 7～14 条） */
     { ACT_STEPPER1, +1.0f },   /* 第 29 条：电机 1 回升（同第 7 条） */
-    { ACT_SERVO1,   242.0f },  /* 第 30 条：1 号舵机 -> 242°（同第 8 条） */
-    { ACT_STEPPER2, -1.6f },   /* 第 31 条：步进电机 2 反转 1.6 圈 */
+    { ACT_SERVO1,   234.0f },  /* 第 30 条：1 号舵机 -> 234°（同第 8 条） */
+    { ACT_STEPPER2, -1.2f },   /* 第 31 条：步进电机 2 反转 1.2 圈 */
     { ACT_STEPPER1, -1.0f },   /* 第 32 条：步进电机 1 反转 1.0 圈（同第 10 条） */
-    { ACT_SERVO3,   50.0f },   /* 第 33 条：3 号舵机 -> 50°（同第 11 条） */
+    { ACT_SERVO3,   55.0f },   /* 第 33 条：3 号舵机 -> 55°（同第 11 条） */
     { ACT_STEPPER1, +1.0f },   /* 第 34 条：电机 1 回升（同第 12 条） */
-    { ACT_STEPPER2, +1.6f },   /* 第 35 条：电机 2 回到原来的角度 */
-    { ACT_SERVO1,   70.0f },   /* 第 36 条：1 号舵机 -> 70°（同第 14 条，最后一条） */
+    { ACT_STEPPER2, +1.2f },   /* 第 35 条：电机 2 回到原来的角度 */
+    { ACT_SERVO1,   68.0f },   /* 第 36 条：1 号舵机 -> 68°（同第 14 条，最后一条） */
     { ACT_STEPPER2, -2.0f },   /* 第 37 条：步进电机 2 反转 2.0 圈（抓完收回） */
     { ACT_SERVO3,   70.0f },   /* 第 38 条：3 号舵机 -> 70°（搬运姿态） */
     /* 下面继续加，例如：
@@ -2386,57 +2461,81 @@ SeqAction_t actions[] =
 const u8 g_action_count = (u8)(sizeof(actions) / sizeof(actions[0]));
 
 
+/* 圆环对位完成后，先把 3 号舵机摆到 40° 再开始获取物料 */
+static const SeqAction_t s_place_prep_actions[] =
+{
+    { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40° */
+};
+#define PLACE_PREP_ACTION_COUNT  ((u8)(sizeof(s_place_prep_actions) / sizeof(s_place_prep_actions[0])))
+/* ===== 放置前获取物料动作（2 号舵机已拆，只剩舵机1/3） =====
+   抓取动作表结束时：1 号舵机在 68°；步进2 最后已转过 -2.0 圈，
+   正对第 1 个物料存放位（对应抓取时 1 号转 298° 放下的位置），
+   所以第 1 个物料不用再动步进2。
+   第 2/3 个物料按抓取时存放位置去取：1 号分别 265°/235°；
+   步进2 去取完后再转回原来的角度（原位置），再去放置。 */
+static const SeqAction_t s_place_get1_actions[] =
+{
+    { ACT_SERVO1,   298.0f },               /* 1号舵机 68° -> 298° */
+    { ACT_STEPPER1, -0.5f },                /* 步进1 下降 -0.5 圈 */
+    { ACT_SERVO3,   0.0f },                 /* 3号舵机夹紧 -> 0°（下限夹到 15°） */
+    { ACT_STEPPER1, 1.5f },                 /* 步进1 升回 +1.5 圈 */
+};
+#define PLACE_GET1_ACTION_COUNT  ((u8)(sizeof(s_place_get1_actions) / sizeof(s_place_get1_actions[0])))
+
+static const SeqAction_t s_place_get2_actions[] =
+{
+    { ACT_SERVO1,   265.0f },               /* 取第 2 个物料 */
+    { ACT_STEPPER2, 0.2f },                 /* 步进2 移到第2个物料位置 */
+    { ACT_STEPPER1, -0.5f },
+    { ACT_SERVO3,   0.0f },
+    { ACT_STEPPER1, 1.5f },
+    { ACT_STEPPER2, -0.2f },                /* 步进2 转回原来的位置/角度 */
+};
+#define PLACE_GET2_ACTION_COUNT  ((u8)(sizeof(s_place_get2_actions) / sizeof(s_place_get2_actions[0])))
+
+static const SeqAction_t s_place_get3_actions[] =
+{
+    { ACT_SERVO1,   234.0f },               /* 取第 3 个物料 */
+    { ACT_STEPPER2, 0.8f },                 /* 步进2 移到第3个物料位置（相对原位置 +0.8） */
+    { ACT_STEPPER1, -0.5f },
+    { ACT_SERVO3,   0.0f },
+    { ACT_STEPPER1, 1.5f },
+    { ACT_STEPPER2, -0.8f },                /* 步进2 转回原来的位置/角度 */
+};
+#define PLACE_GET3_ACTION_COUNT  ((u8)(sizeof(s_place_get3_actions) / sizeof(s_place_get3_actions[0])))
+
 /* 圆环2的放置动作；执行顺序由 s_place_order[] 决定 */
 static const SeqAction_t s_place_ring2_actions[] =
 {
-    { ACT_SERVO3,   40.0f },                /* 1. 3号舵机 -> 40° */
-    { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机：运行时按放置顺序覆盖 */
-    { ACT_SERVO1,   239.0f },               /* 3. 1号舵机 -> 239° */
-    { ACT_STEPPER1, -1.1f },                /* 4. 步进1 -1.1 圈 */
-    { ACT_SERVO3,   0.0f },                 /* 5. 3号舵机 -> 0° */
-    { ACT_STEPPER1, 1.1f },                 /* 6. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   72.0f },                /* 7. 1号舵机 -> 72° */
-    { ACT_STEPPER1, -3.28f },                /* 8. 步进1 -3.28 圈 */
-    { ACT_SERVO3,   40.0f },                /* 9. 3号舵机 -> 40° */
-    { ACT_STEPPER1, 3.28f },                 /* 10. 步进1 +3.28 圈 */
+    { ACT_SERVO1,   72.0f },                /* 1号舵机 -> 72° */
+    { ACT_STEPPER1, -4.28f },               /* 步进1 -4.28 圈 */
+    { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
+    { ACT_STEPPER1, 3.28f },                /* 步进1 +3.28 圈 */
 };
 #define PLACE_RING2_ACTION_COUNT  ((u8)(sizeof(s_place_ring2_actions) / sizeof(s_place_ring2_actions[0])))
 
 /* 圆环1的放置动作（当前顺序：圆环3之后） */
 static const SeqAction_t s_place_ring1_actions[] =
 {
-    { ACT_SERVO3,   40.0f },                /* 1. 3号舵机 -> 40° */
-    { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机：运行时按放置顺序覆盖 */
-    { ACT_SERVO1,   242.0f },               /* 3. 1号舵机 -> 242° */
-    { ACT_STEPPER1, -1.1f },                /* 4. 步进1 -1.1 圈 */
-    { ACT_SERVO3,   0.0f },                 /* 5. 3号舵机 -> 0° */
-    { ACT_STEPPER1, 1.1f },                 /* 6. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   119.0f },                /* 7. 1号舵机 -> 119° */
-    { ACT_STEPPER2, 1.1f },                 /* 8. 步进2 +1.1 圈 */
-    { ACT_STEPPER1, -3.28f },               /* 9. 步进1 -3.28 圈 */
-    { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
-    { ACT_STEPPER1, 3.28f },                /* 11. 步进1 +3.28 圈 */
-    { ACT_STEPPER2, -1.1f },                /* 12. 步进2 -1.1 圈 */
+    { ACT_SERVO1,   119.0f },               /* 1号舵机 -> 119° */
+    { ACT_STEPPER2, 1.1f },                 /* 步进2 +1.1 圈 */
+    { ACT_STEPPER1, -4.28f },               /* 步进1 -4.28 圈 */
+    { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
+    { ACT_STEPPER1, 3.28f },                /* 步进1 +3.28 圈 */
+    { ACT_STEPPER2, -1.1f },                /* 步进2 -1.1 圈 */
 };
 #define PLACE_RING1_ACTION_COUNT  ((u8)(sizeof(s_place_ring1_actions) / sizeof(s_place_ring1_actions[0])))
 
 /* 圆环3的放置动作（当前顺序：圆环2之后） */
 static const SeqAction_t s_place_ring3_actions[] =
 {
-    { ACT_SERVO3,   40.0f },                /* 1. 3号舵机 -> 40° */
-    { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机：运行时按放置顺序覆盖 */
-    { ACT_SERVO1,   240.0f },               /* 3. 1号舵机 -> 240° */
-    { ACT_STEPPER1, -1.1f },                /* 4. 步进1 -1.1 圈 */
-    { ACT_SERVO3,   -10.0f },                 /* 5. 3号舵机 -> -10° */
-    { ACT_STEPPER1, 1.1f },                 /* 6. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   30.0f },               /* 7. 1号舵机 -> 30° */
-    { ACT_STEPPER2, 1.9f },                 /* 8. 步进2 +1.9 圈 */
-    { ACT_STEPPER1, -3.28f },               /* 9. 步进1 -3.28 圈 */
-    { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
-    { ACT_STEPPER1, 3.28f },                /* 11. 步进1 +3.28 圈 */
-    { ACT_STEPPER2, -1.9f },                /* 12. 步进2 -1.9 圈 */
+    { ACT_SERVO1,   30.0f },                /* 1号舵机 -> 30° */
+    { ACT_STEPPER2, 1.9f },                 /* 步进2 +1.9 圈 */
+    { ACT_STEPPER1, -4.28f },               /* 步进1 -4.28 圈 */
+    { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
+    { ACT_STEPPER1, 3.28f },                /* 步进1 +3.28 圈 */
+    { ACT_STEPPER2, -1.9f },                /* 步进2 -1.9 圈 */
 };
-
 #define PLACE_RING3_ACTION_COUNT  ((u8)(sizeof(s_place_ring3_actions) / sizeof(s_place_ring3_actions[0])))
 
 /* ===== 第二轮暂存区专用放置表 =====
@@ -2445,108 +2544,104 @@ static const SeqAction_t s_place_ring3_actions[] =
 /* 圆环2：第二轮暂存区专用（第一轮那张表原样复制，可单独改） */
 static const SeqAction_t s_place_store2_ring2_actions[] =
 {
-    { ACT_SERVO3,   40.0f },                /* 1. 3号舵机 -> 40° */
-    { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机：运行时按放置顺序覆盖 */
-    { ACT_SERVO1,   239.0f },               /* 3. 1号舵机 -> 239° */
-    { ACT_STEPPER1, -1.1f },                /* 4. 步进1 -1.1 圈 */
-    { ACT_SERVO3,   0.0f },                 /* 5. 3号舵机 -> 0° */
-    { ACT_STEPPER1, 1.1f },                 /* 6. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   72.0f },                /* 7. 1号舵机 -> 72° */
-    { ACT_STEPPER1, -2.28f },                /* 8. 步进1 -2.28 圈 */
-    { ACT_SERVO3,   40.0f },                /* 9. 3号舵机 -> 40° */
-    { ACT_STEPPER1, 2.28f },                 /* 10. 步进1 +2.28 圈 */
+    { ACT_SERVO1,   72.0f },                /* 1号舵机 -> 72° */
+    { ACT_STEPPER1, -2.28f },               /* 步进1 -2.28 圈 */
+    { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
+    { ACT_STEPPER1, 2.28f },                /* 步进1 +2.28 圈 */
 };
 #define PLACE_STORE2_RING2_ACTION_COUNT  ((u8)(sizeof(s_place_store2_ring2_actions) / sizeof(s_place_store2_ring2_actions[0])))
 
 /* 圆环1：第二轮暂存区专用（第一轮那张表原样复制，可单独改） */
 static const SeqAction_t s_place_store2_ring1_actions[] =
 {
-    { ACT_SERVO3,   40.0f },                /* 1. 3号舵机 -> 40° */
-    { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机：运行时按放置顺序覆盖 */
-    { ACT_SERVO1,   242.0f },               /* 3. 1号舵机 -> 242° */
-    { ACT_STEPPER1, -1.1f },                /* 4. 步进1 -1.1 圈 */
-    { ACT_SERVO3,   0.0f },                 /* 5. 3号舵机 -> 0° */
-    { ACT_STEPPER1, 1.1f },                 /* 6. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   119.0f },                /* 7. 1号舵机 -> 119° */
-    { ACT_STEPPER2, 1.1f },                 /* 8. 步进2 +1.1 圈 */
-    { ACT_STEPPER1, -2.28f },               /* 9. 步进1 -2.28 圈 */
-    { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
-    { ACT_STEPPER1, 2.28f },                /* 11. 步进1 +2.28 圈 */
-    { ACT_STEPPER2, -1.1f },                /* 12. 步进2 -1.1 圈 */
+    { ACT_SERVO1,   119.0f },               /* 1号舵机 -> 119° */
+    { ACT_STEPPER2, 1.1f },                 /* 步进2 +1.1 圈 */
+    { ACT_STEPPER1, -2.28f },               /* 步进1 -2.28 圈 */
+    { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
+    { ACT_STEPPER1, 2.28f },                /* 步进1 +2.28 圈 */
+    { ACT_STEPPER2, -1.1f },                /* 步进2 -1.1 圈 */
 };
 #define PLACE_STORE2_RING1_ACTION_COUNT  ((u8)(sizeof(s_place_store2_ring1_actions) / sizeof(s_place_store2_ring1_actions[0])))
 
 /* 圆环3：第二轮暂存区专用（第一轮那张表原样复制，可单独改） */
 static const SeqAction_t s_place_store2_ring3_actions[] =
 {
-    { ACT_SERVO3,   40.0f },                /* 1. 3号舵机 -> 40° */
-    { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机：运行时按放置顺序覆盖 */
-    { ACT_SERVO1,   240.0f },               /* 3. 1号舵机 -> 240° */
-    { ACT_STEPPER1, -1.1f },                /* 4. 步进1 -1.1 圈 */
-    { ACT_SERVO3,   -10.0f },                 /* 5. 3号舵机 -> -10° */
-    { ACT_STEPPER1, 1.1f },                 /* 6. 步进1 +1.1 圈 */
-    { ACT_SERVO1,   30.0f },               /* 7. 1号舵机 -> 30° */
-    { ACT_STEPPER2, 1.9f },                 /* 8. 步进2 +1.9 圈 */
-    { ACT_STEPPER1, -2.28f },               /* 9. 步进1 -2.28 圈 */
-    { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
-    { ACT_STEPPER1, 2.28f },                /* 11. 步进1 +2.28 圈 */
-    { ACT_STEPPER2, -1.9f },                /* 12. 步进2 -1.9 圈 */
+    { ACT_SERVO1,   30.0f },                /* 1号舵机 -> 30° */
+    { ACT_STEPPER2, 1.9f },                 /* 步进2 +1.9 圈 */
+    { ACT_STEPPER1, -2.28f },               /* 步进1 -2.28 圈 */
+    { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
+    { ACT_STEPPER1, 2.28f },                /* 步进1 +2.28 圈 */
+    { ACT_STEPPER2, -1.9f },                /* 步进2 -1.9 圈 */
 };
-
 #define PLACE_STORE2_RING3_ACTION_COUNT  ((u8)(sizeof(s_place_store2_ring3_actions) / sizeof(s_place_store2_ring3_actions[0])))
 
 
-/* 圆环2的回收动作；2号舵机角度由 s_place_order[] 中的位置覆盖 */
+/* 圆环2的回收动作（只从圆环取回物料，放到车上的动作在后面单独执行） */
 static const SeqAction_t s_place_recover_ring2_actions[] =
 {
-    { ACT_SERVO1,   72.0f },                /* 1. 1号舵机 -> 72° */
-    { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机 -> 17°（按顺序覆盖） */
-    { ACT_STEPPER1, -3.28f },               /* 3. 步进1 -3.28 圈 */
-    { ACT_SERVO3,   0.0f },                 /* 4. 3号舵机 -> 0° */
-    { ACT_STEPPER1, 3.28f },                /* 5. 步进1 +3.28 圈 */
-    { ACT_SERVO1,   242.0f },               /* 6. 1号舵机 -> 242° */
-    { ACT_STEPPER1, -1.1f },                /* 7. 步进1 -1.1 圈 */
-    { ACT_SERVO3,   40.0f },                /* 8. 3号舵机 -> 40° */
-    { ACT_STEPPER1, 1.1f },                 /* 9. 步进1 +1.1 圈 */
-//   { ACT_SERVO1,   70.0f },                /* 10. 1号舵机 -> 70° */
+    { ACT_SERVO1,   72.0f },                /* 1号舵机 -> 72° */
+    { ACT_STEPPER1, -3.28f },               /* 步进1 -3.28 圈 */
+    { ACT_SERVO3,   0.0f },                 /* 3号舵机 -> 0°（夹紧物料） */
+    { ACT_STEPPER1, 3.28f },                /* 步进1 +3.28 圈 */
 };
 #define PLACE_RECOVER_RING2_ACTION_COUNT  ((u8)(sizeof(s_place_recover_ring2_actions) / sizeof(s_place_recover_ring2_actions[0])))
 
-/* 圆环1的回收动作；2号舵机在放置角度基础上 */
+/* 圆环1的回收动作（只从圆环取回物料） */
 static const SeqAction_t s_place_recover_ring1_actions[] =
 {
-    { ACT_SERVO1,   119.0f },                /* 1. 1号舵机 -> 119° */
-    { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机 -> 上一次角度 +90°（按顺序覆盖） */
-    { ACT_STEPPER2, 1.1f },                 /* 3. 步进2 +1.1 圈 */
-    { ACT_STEPPER1, -3.28f },               /* 4. 步进1 -3.28 圈 */
-    { ACT_SERVO3,   0.0f },                 /* 5. 3号舵机 -> 0° */
-    { ACT_STEPPER1, 3.28f },                /* 6. 步进1 +3.28 圈 */
-    { ACT_STEPPER2, -1.1f },                /* 7. 步进2 -1.1 圈 */
-    { ACT_SERVO1,   242.0f },               /* 8. 1号舵机 -> 242° */
-    { ACT_STEPPER1, -1.1f },                /* 9. 步进1 -1.1 圈 */
-    { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
-    { ACT_STEPPER1, 1.1f },                 /* 11. 步进1 +1.1 圈 */
-//    { ACT_SERVO1,   70.0f },                /* 12. 1号舵机 -> 70° */
+    { ACT_SERVO1,   119.0f },               /* 1号舵机 -> 119° */
+    { ACT_STEPPER2, 1.1f },                 /* 步进2 +1.1 圈 */
+    { ACT_STEPPER1, -3.28f },               /* 步进1 -3.28 圈 */
+    { ACT_SERVO3,   0.0f },                 /* 3号舵机 -> 0°（夹紧物料） */
+    { ACT_STEPPER1, 3.28f },                /* 步进1 +3.28 圈 */
+    { ACT_STEPPER2, -1.1f },                /* 步进2 -1.1 圈 */
 };
 #define PLACE_RECOVER_RING1_ACTION_COUNT  ((u8)(sizeof(s_place_recover_ring1_actions) / sizeof(s_place_recover_ring1_actions[0])))
 
-/* 圆环3的回收动作；2号舵机在放置角度基础上 */
+/* 圆环3的回收动作（只从圆环取回物料） */
 static const SeqAction_t s_place_recover_ring3_actions[] =
 {
-    { ACT_SERVO1,   30.0f },               /* 1. 1号舵机 -> 30° */
-    { ACT_SERVO2,   PLACE_SERVO2_FIRST_DEG }, /* 2. 2号舵机 -> 上一次角度 +90°（按顺序覆盖） */
-    { ACT_STEPPER2, 1.9f },                 /* 3. 步进2 +1.9 圈 */
-    { ACT_STEPPER1, -3.28f },               /* 4. 步进1 -3.28 圈 */
-    { ACT_SERVO3,   0.0f },                 /* 5. 3号舵机 -> 0° */
-    { ACT_STEPPER1, 3.28f },                /* 6. 步进1 +3.28 圈 */
-    { ACT_STEPPER2, -1.9f },                /* 7. 步进2 -1.9 圈 */
-    { ACT_SERVO1,   242.0f },               /* 8. 1号舵机 -> 242° */
-    { ACT_STEPPER1, -1.1f },                /* 9. 步进1 -1.1 圈 */
-    { ACT_SERVO3,   40.0f },                /* 10. 3号舵机 -> 40° */
-    { ACT_STEPPER1, 1.1f },                 /* 11. 步进1 +1.1 圈 */
-//    { ACT_SERVO1,   70.0f },                /* 12. 1号舵机 -> 70° */
+    { ACT_SERVO1,   30.0f },                /* 1号舵机 -> 30° */
+    { ACT_STEPPER2, 1.9f },                 /* 步进2 +1.9 圈 */
+    { ACT_STEPPER1, -3.28f },               /* 步进1 -3.28 圈 */
+    { ACT_SERVO3,   0.0f },                 /* 3号舵机 -> 0°（夹紧物料） */
+    { ACT_STEPPER1, 3.28f },                /* 步进1 +3.28 圈 */
+    { ACT_STEPPER2, -1.9f },                /* 步进2 -1.9 圈 */
 };
 #define PLACE_RECOVER_RING3_ACTION_COUNT  ((u8)(sizeof(s_place_recover_ring3_actions) / sizeof(s_place_recover_ring3_actions[0])))
+
+/* ===== 回收后把物料放回车上槽位的动作 =====
+   与获取动作走同样的槽位位置，区别是 3 号舵机用 40° 松开物料。 */
+static const SeqAction_t s_place_put1_actions[] =
+{
+    { ACT_SERVO1,   298.0f },               /* 1号舵机 -> 298° */
+    { ACT_STEPPER1, -0.5f },                /* 步进1 下降 -0.5 圈 */
+    { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
+    { ACT_STEPPER1, 0.5f },                 /* 步进1 升回 +0.5 圈 */
+};
+#define PLACE_PUT1_ACTION_COUNT  ((u8)(sizeof(s_place_put1_actions) / sizeof(s_place_put1_actions[0])))
+
+static const SeqAction_t s_place_put2_actions[] =
+{
+    { ACT_SERVO1,   265.0f },               /* 第 2 个槽位 */
+    { ACT_STEPPER2, 0.2f },                 /* 步进2 移到第2个物料位置 */
+    { ACT_STEPPER1, -0.5f },
+    { ACT_SERVO3,   40.0f },
+    { ACT_STEPPER1, 0.5f },
+    { ACT_STEPPER2, -0.2f },                /* 步进2 转回原来的位置/角度 */
+};
+#define PLACE_PUT2_ACTION_COUNT  ((u8)(sizeof(s_place_put2_actions) / sizeof(s_place_put2_actions[0])))
+
+static const SeqAction_t s_place_put3_actions[] =
+{
+    { ACT_SERVO1,   234.0f },               /* 第 3 个槽位 */
+    { ACT_STEPPER2, 0.8f },                 /* 步进2 移到第3个物料位置 */
+    { ACT_STEPPER1, -0.5f },
+    { ACT_SERVO3,   40.0f },
+    { ACT_STEPPER1, 0.5f },
+    { ACT_STEPPER2, -0.8f },                /* 步进2 转回原来的位置/角度 */
+};
+#define PLACE_PUT3_ACTION_COUNT  ((u8)(sizeof(s_place_put3_actions) / sizeof(s_place_put3_actions[0])))
 
 
 
@@ -2555,6 +2650,9 @@ static void Place_DoAction(const SeqParams_t *p, const SeqAction_t *a)
 {
     u8 kind;
     SeqAction_t act;
+    float prev_ang;
+    float target_ang;
+    float delta;
 
     act = *a;
     if (act.kind == ACT_SERVO2)
@@ -2563,6 +2661,21 @@ static void Place_DoAction(const SeqParams_t *p, const SeqAction_t *a)
     }
 
     kind = act.kind;
+    prev_ang   = 0.0f;
+    target_ang = act.value;
+    if (kind == ACT_SERVO1)
+    {
+        prev_ang = Servo_GetAngle(SERVO_1);
+    }
+    else if (kind == ACT_SERVO3)
+    {
+        prev_ang = Servo_GetAngle(SERVO_3);
+        if (target_ang < GRAB_SERVO3_CLOSE_DEG)
+        {
+            target_ang = GRAB_SERVO3_CLOSE_DEG;
+        }
+    }
+
     KeySeq_DoAction(p, &act);
 
     s_place_act_tick = Tick_Get();
@@ -2578,9 +2691,21 @@ static void Place_DoAction(const SeqParams_t *p, const SeqAction_t *a)
     }
     else
     {
-        s_place_act_axis = 0U;      /* 舵机：等固定间隙 */
-        if (kind == ACT_SERVO3) { s_place_servo_gap_ms = PLACE_SERVO_GAP_FAST_MS; }
-        else                    { s_place_servo_gap_ms = PLACE_SERVO_GAP_MS; }
+        s_place_act_axis = 0U;      /* 舵机：按转角等它停稳，再执行下一个电机 */
+        delta = target_ang - prev_ang;
+        if (delta < 0.0f) { delta = -delta; }
+        if (kind == ACT_SERVO3)
+        {
+            s_place_servo_gap_ms = PLACE_SERVO_GAP_FAST_MS + (u32)(delta * (float)PLACE_SERVO_DEG_MS);
+        }
+        else if (kind == ACT_SERVO1)
+        {
+            s_place_servo_gap_ms = PLACE_SERVO_GAP_MS + (u32)(delta * (float)PLACE_SERVO_DEG_MS);
+        }
+        else
+        {
+            s_place_servo_gap_ms = PLACE_SERVO_GAP_MS;
+        }
     }
 }
 
@@ -2589,11 +2714,19 @@ static u8 Place_WaitBusy(void)
 {
     if (s_place_act_axis == 1U)
     {
-        return (Stepper_IsBusy(STEPPER_AXIS_1) != 0U) ? 1U : 0U;
+        if (Stepper_IsBusy(STEPPER_AXIS_1) != 0U)
+        {
+            return 1U;
+        }
+        return (Tick_Elapsed(s_place_act_tick) < PLACE_STEPPER_SETTLE_MS) ? 1U : 0U;
     }
     if (s_place_act_axis == 2U)
     {
-        return (Stepper_IsBusy(STEPPER_AXIS_2) != 0U) ? 1U : 0U;
+        if (Stepper_IsBusy(STEPPER_AXIS_2) != 0U)
+        {
+            return 1U;
+        }
+        return (Tick_Elapsed(s_place_act_tick) < PLACE_STEPPER_SETTLE_MS) ? 1U : 0U;
     }
 
     return (Tick_Elapsed(s_place_act_tick) < s_place_servo_gap_ms) ? 1U : 0U;
@@ -2669,6 +2802,193 @@ static u8 Place_RunRecoverRing3Actions(const SeqParams_t *p)
     return Place_RunActions(s_place_recover_ring3_actions, PLACE_RECOVER_RING3_ACTION_COUNT, p);
 }
 
+
+/* 放置/回收动作序列（视觉对位完成后或测试模式直接调用）：
+   phase 2 = 获取物料，phase 1 = 执行放置表/回收表，phase 3 = 回收后放到车上。
+   skip_recover = 1 时只执行 3 个放置（暂存区）；store2 = 1 时放置用第二轮暂存区专用表。
+   返回 1 = 整个序列完成。 */
+static u8 Place_RunSeqTask(const SeqParams_t *p, u8 skip_recover, u8 store2)
+{
+    u8 done;
+    u8 ring;
+    u8 ri;
+
+    if (s_place_seq_idx >= (skip_recover ? PLACE_ORDER_COUNT : (2U * PLACE_ORDER_COUNT)))
+    {
+        return 1U;
+    }
+
+    /* 阶段 4：圆环对位完成后先把 3 号舵机摆到 40° */
+    if (s_place_phase == 4U)
+    {
+        done = Place_RunActions(s_place_prep_actions, PLACE_PREP_ACTION_COUNT, p);
+        if (done != 0U)
+        {
+            s_place_act_idx  = 0U;
+            s_place_act_busy = 0U;
+            s_place_act_axis = 0U;
+            s_place_phase    = 2U;   /* 接着获取第一个物料 */
+        }
+        return 0U;
+    }
+
+    /* 阶段 2：按放置顺序获取第 1/2/3 个物料 */
+    if (s_place_phase == 2U)
+    {
+        if (s_place_seq_idx == 0U)
+        {
+            done = Place_RunActions(s_place_get1_actions, PLACE_GET1_ACTION_COUNT, p);
+        }
+        else if (s_place_seq_idx == 1U)
+        {
+            done = Place_RunActions(s_place_get2_actions, PLACE_GET2_ACTION_COUNT, p);
+        }
+        else
+        {
+            done = Place_RunActions(s_place_get3_actions, PLACE_GET3_ACTION_COUNT, p);
+        }
+
+        if (done != 0U)
+        {
+            s_place_act_idx  = 0U;
+            s_place_act_busy = 0U;
+            s_place_act_axis = 0U;
+            s_place_phase    = 1U;   /* 获取完再看该放哪个圆环 */
+        }
+        return 0U;
+    }
+
+    /* 阶段 3：回收动作完成后，把物料放到车上对应槽位 */
+    if (s_place_phase == 3U)
+    {
+        ri = (u8)(s_place_seq_idx - PLACE_ORDER_COUNT);
+        if (ri == 0U)
+        {
+            done = Place_RunActions(s_place_put1_actions, PLACE_PUT1_ACTION_COUNT, p);
+        }
+        else if (ri == 1U)
+        {
+            done = Place_RunActions(s_place_put2_actions, PLACE_PUT2_ACTION_COUNT, p);
+        }
+        else
+        {
+            done = Place_RunActions(s_place_put3_actions, PLACE_PUT3_ACTION_COUNT, p);
+        }
+
+        if (done != 0U)
+        {
+            s_place_act_idx  = 0U;
+            s_place_act_busy = 0U;
+            s_place_act_axis = 0U;
+            s_place_seq_idx++;
+            s_place_phase = 1U;
+        }
+        return 0U;
+    }
+
+    /* 阶段 1：执行放置表和回收表 */
+    if (s_place_seq_idx < PLACE_ORDER_COUNT)
+    {
+        ring = s_place_order[s_place_seq_idx];
+        s_place_servo2_deg = PLACE_SERVO2_DEG(s_place_seq_idx);
+        if (store2 != 0U)
+        {
+            if (ring == 2U)
+            {
+                done = Place_RunStore2Ring2Actions(p);
+            }
+            else if (ring == 1U)
+            {
+                done = Place_RunStore2Ring1Actions(p);
+            }
+            else
+            {
+                done = Place_RunStore2Ring3Actions(p);
+            }
+        }
+        else
+        {
+            if (ring == 2U)
+            {
+                done = Place_RunRing2Actions(p);
+            }
+            else if (ring == 1U)
+            {
+                done = Place_RunRing1Actions(p);
+            }
+            else
+            {
+                done = Place_RunRing3Actions(p);
+            }
+        }
+    }
+    else
+    {
+        ri   = (u8)(s_place_seq_idx - PLACE_ORDER_COUNT);
+        ring = s_place_order[ri];
+        s_place_servo2_deg = PLACE_SERVO2_DEG(ri);
+        if (ring == 2U)
+        {
+            done = Place_RunRecoverRing2Actions(p);
+        }
+        else if (ring == 1U)
+        {
+            done = Place_RunRecoverRing1Actions(p);
+        }
+        else
+        {
+            done = Place_RunRecoverRing3Actions(p);
+        }
+    }
+
+    if (done != 0U)
+    {
+        s_place_act_idx  = 0U;
+        s_place_act_busy = 0U;
+        s_place_act_axis = 0U;
+        if (s_place_seq_idx < PLACE_ORDER_COUNT)
+        {
+            s_place_seq_idx++;
+            if (s_place_seq_idx < PLACE_ORDER_COUNT)
+            {
+                s_place_phase = 2U;  /* 下一个物料：先获取再选圆环 */
+            }
+        }
+        else
+        {
+            s_place_phase = 3U;      /* 回收完：把物料放到车上 */
+        }
+    }
+    return 0U;
+}
+
+/* 不做三圆视觉对位，直接按 s_place_order[] 执行 3 个放置 + 3 个回收。
+   用于抓取测试后单独调放置动作；返回 1 = 全部动作完成。 */
+u8 Place_RunNoAlignTask(const SeqParams_t *p)
+{
+    if (s_place_started == 0U)
+    {
+        Place_LoadQR(s_place_round);
+        Place_Reset();
+        s_place_skip_recover = 0U;   /* 粗加工区：3 个放置 + 3 个回收 */
+        s_place_started      = 1U;
+        s_place_phase        = 2U;   /* 先执行获取物料动作 */
+        s_place_act_idx      = 0U;
+        s_place_act_busy     = 0U;
+        s_place_act_axis     = 0U;
+        s_place_seq_idx      = 0U;
+        return 0U;
+    }
+
+    if (Place_RunSeqTask(p, 0U, 0U) != 0U)
+    {
+        Hold_Release();
+        Mecanum_Stop();
+        Place_Reset();
+        return 1U;
+    }
+    return 0U;
+}
 
 /* 机械臂动作做完以后，把车头转回对位完成时记下的角度。
    返回 1 = 已经到位（或不用转），0 = 还在转 */
@@ -2761,87 +3081,15 @@ u8 Place_Task(const SeqParams_t *p)
     }
 
 
-    /* 对位完成之后：执行放置动作；动作全部跑完才返回 1 */
-    if (s_place_phase == 1U)
+    /* 对位完成之后：按获取→放置→回收→放到车上的顺序执行动作；全部跑完才返回 1 */
+    if (s_place_phase != 0U)
     {
-        u8 done;
-        u8 ring;
-        u8 ri;
-
-        if (s_place_seq_idx >= ((s_place_skip_recover != 0U)
-                                ? PLACE_ORDER_COUNT
-                                : (2U * PLACE_ORDER_COUNT)))
+        if (Place_RunSeqTask(p, s_place_skip_recover, store2) != 0U)
         {
             Hold_Release();
             Mecanum_Stop();
             return 1U;   /* 批次不在这里切：s_place_round 在每次原料抓取时按批次设好 */
         }
-
-        if (s_place_seq_idx < PLACE_ORDER_COUNT)
-        {
-            ring = s_place_order[s_place_seq_idx];
-            s_place_servo2_deg = PLACE_SERVO2_DEG(s_place_seq_idx);
-
-            if ((s_place_skip_recover != 0U) && (s_place_round != 0U))
-            {
-                /* 第二轮暂存区：用下面单独复制的那三张表 */
-                if (ring == 2U)
-                {
-                    done = Place_RunStore2Ring2Actions(p);
-                }
-                else if (ring == 1U)
-                {
-                    done = Place_RunStore2Ring1Actions(p);
-                }
-                else
-                {
-                    done = Place_RunStore2Ring3Actions(p);
-                }
-            }
-            else
-            {
-                if (ring == 2U)
-                {
-                    done = Place_RunRing2Actions(p);
-                }
-                else if (ring == 1U)
-                {
-                    done = Place_RunRing1Actions(p);
-                }
-                else
-                {
-                    done = Place_RunRing3Actions(p);
-                }
-            }
-        }
-        else
-        {
-            ri   = s_place_seq_idx - PLACE_ORDER_COUNT;
-            ring = s_place_order[ri];
-            s_place_servo2_deg = PLACE_SERVO2_DEG(ri);
-
-            if (ring == 2U)
-            {
-                done = Place_RunRecoverRing2Actions(p);
-            }
-            else if (ring == 1U)
-            {
-                done = Place_RunRecoverRing1Actions(p);
-            }
-            else
-            {
-                done = Place_RunRecoverRing3Actions(p);
-            }
-        }
-
-        if (done != 0U)
-        {
-            s_place_act_idx  = 0U;
-            s_place_act_busy = 0U;
-            s_place_act_axis = 0U;
-            s_place_seq_idx++;
-        }
-
         return 0U;
     }
 
@@ -2970,7 +3218,7 @@ u8 Place_Task(const SeqParams_t *p)
     if ((Demo_Abs(xerr) <= 4) && (Demo_Abs(yerr) <= 4) &&
         (Tick_Elapsed(s_place_start_tick) >= PLACE_ALIGN_FALLBACK_MS))
     {
-        s_place_phase    = 1U;
+        s_place_phase    = 4U;   /* 先让3号舵机到 40° 再获取物料 */
         s_place_act_idx  = 0U;
         s_place_act_busy = 0U;
         s_place_act_axis = 0U;
@@ -2985,7 +3233,7 @@ u8 Place_Task(const SeqParams_t *p)
         s_place_yaw    = CarPID_GetYaw();
         s_place_yaw_ok = 1U;
         /* 对位完成：转入放置动作，动作跑完才返回 1 */
-        s_place_phase    = 1U;
+        s_place_phase    = 4U;   /* 先让3号舵机到 40° 再获取物料 */
         s_place_act_idx  = 0U;
         s_place_act_busy = 0U;
         s_place_act_axis = 0U;
