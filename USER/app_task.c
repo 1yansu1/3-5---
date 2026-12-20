@@ -1160,6 +1160,26 @@ static void Place_LoadQR(u8 round)
     }
 }
 
+/* 第二轮暂存区对位：第一轮放在 2 号圆环上的物料编号。
+   第一轮抓取顺序 = 二维码第 1 组，放置到圆环的顺序 = 第 2 组：
+   第 i 个抓到的物料放到 圆环 s_place_order[i]，所以找到第 2 组里
+   圆环 2 的位置 i，对应第 1 组第 i 位就是圆环 2 上的物料编号。 */
+char Place_Store2MaterialDigit(void)
+{
+    const char *grab  = s_qr_g[0];
+    const char *place = s_qr_g[1];
+    u8 i;
+
+    for (i = 0U; i < 3U; i++)
+    {
+        if ((place[i] == '2') && (grab[i] >= '1') && (grab[i] <= '5'))
+        {
+            return grab[i];
+        }
+    }
+    return '2';     /* 解析不到时按 2 号（黄色）兜底 */
+}
+
 typedef enum
 {
     GRAB_IDLE = 0,
@@ -1261,6 +1281,7 @@ static u32 s_align_tick;       /* 发完 ALL 的等待计时 */
 static u32 s_align_all_tick;   /* ALL 重发计时，防丢 */
 static u32 s_arm_settle_tick;  /* 舵机动作完的稳定计时 */
 static float s_align_yaw;      /* 对位开始时记下的车头方向：整个过程不转向 */
+s32 s_grab_align_fwd_mm = 0;    /* 原料区对位期间沿车头向前的净位移(mm，向前为正)：抓完判断是否跳过前移 */
 static float s_grab_yaw;          /* 抓取前记下的车头角度 */
 static u8    s_grab_yaw_ok;       /* 1 = 记下的角度有效 */
 static u8    s_grab_return_enable = GRAB_RETURN_ENABLE;  /* 回正开关（变量形式，避免编译器的不可达警告） */
@@ -1317,6 +1338,7 @@ void Grab_Reset(void)
     s_ref_lost_active = 0U;
     s_ref_lost_tick   = 0U;
     s_align_have_prev = 0U;
+    s_grab_align_fwd_mm = 0;
     s_arm_settle_tick = 0U;
     s_grab_yaw        = 0.0f;
     s_grab_yaw_ok     = 0U;
@@ -1552,8 +1574,15 @@ static u8 Grab_AlignTask(void)
     else
     {
         /* 偏左 -> 后退（负），偏右 -> 前进（正） */
+        s32 drive_cmd = (ex < 0) ? -step : step;
+
         CarPID_SetNextYawTarget(s_align_yaw);   /* 方向不变，只平移 */
-        (void)CarPID_DriveDistance((ex < 0) ? -step : step, spd);
+        if (CarPID_DriveDistance(drive_cmd, spd) != 0U)
+        {
+            /* 记录对位期间向前的净距离（含补偿后的实际指令距离），
+               抓完后判断是否还要继续前移 */
+            s_grab_align_fwd_mm += drive_cmd;
+        }
     }
 
     s_still_init = 0U;              /* 车动了，画面会变，重新判断静止 */
@@ -1994,6 +2023,7 @@ u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
                 s_align_gain      = 100U;
                 s_align_have_last = 0U;
                 s_align_yaw       = CarPID_GetYaw();   /* 锁住车头方向，对位只平移不原地转 */
+                s_grab_align_fwd_mm = 0;
                 s_align_last_tick = Tick_Get();
                 s_grab_ref_ok     = 0U;
                 s_align_have_prev = 0U;
@@ -2551,7 +2581,7 @@ static const SeqAction_t s_place_store2_ring2_actions[] =
 /* 圆环1：第二轮暂存区专用（与第一轮完全一致，可单独改） */
 static const SeqAction_t s_place_store2_ring1_actions[] =
 {
-    { ACT_SERVO1,   119.0f },               /* 1号舵机 -> 119° */
+    { ACT_SERVO1,   118.0f },               /* 1号舵机 -> 118° */
     { ACT_STEPPER2, 1.1f },                 /* 步进2 +1.1 圈 */
     { ACT_STEPPER1, -2.28f },               /* 步进1 -2.28 圈 */
     { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
@@ -2563,7 +2593,7 @@ static const SeqAction_t s_place_store2_ring1_actions[] =
 /* 圆环3：第二轮暂存区专用（与第一轮完全一致，可单独改） */
 static const SeqAction_t s_place_store2_ring3_actions[] =
 {
-    { ACT_SERVO1,   30.0f },                /* 1号舵机 -> 30° */
+    { ACT_SERVO1,   27.0f },                /* 1号舵机 -> 27° */
     { ACT_STEPPER2, 1.9f },                 /* 步进2 +1.9 圈 */
     { ACT_STEPPER1, -2.28f },               /* 步进1 -2.28 圈 */
     { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */

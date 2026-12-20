@@ -442,6 +442,13 @@
 /* 原料区抓完物料后，小车先沿当前车头方向向前再走一小段距离（mm） */
 #define NAV_RAW_AFTER_GRAB_MM      50
 #define NAV_RAW_AFTER_GRAB_SPEED   300
+/* 原料区视觉对位时，如果车向前（现场看向下）净移动超过这个距离 mm，
+   说明已经很靠前/靠近边界了，抓完就不再执行上面的前移，避免压线出局。 */
+#define NAV_RAW_SKIP_FWD_IF_ALIGN_MM 20
+/* 原料区视觉对位时如果车向上（后退方向）净移动超过这个距离 mm，
+   抓完物料后向下（前进方向）额外多走 NAV_RAW_UP_EXTRA_FWD_MM。 */
+#define NAV_RAW_UP_EXTRA_THRESH_MM   20
+#define NAV_RAW_UP_EXTRA_FWD_MM      30
 
 /* 起步先斜走一段（车头方向不变），然后照常走 A* 路线。
    NAV_START_DIAG_SIDE：0 = 车头左前方，1 = 车头右前方。 */

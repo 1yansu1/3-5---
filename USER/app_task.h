@@ -43,6 +43,7 @@ extern u8    s_place_round;
 extern u8    s_place_skip_recover;
 extern u8    s_place_yaw_ok;
 extern u8    s_place_turning_back;
+extern s32   s_grab_align_fwd_mm;
 extern float s_servo2_deg;
 extern u8    s_servo2_deg_valid;
 
@@ -59,6 +60,7 @@ void Place_Reset(void);
 u8   Place_TurnBack(void);
 u8   Place_Task(const SeqParams_t *p);
 u8   Place_RunNoAlignTask(const SeqParams_t *p);
+char Place_Store2MaterialDigit(void);
 u8   Seq_Start(void);
 void Seq_Task(void);
 u8   KeySeq_Task(const SeqParams_t *p, const SeqAction_t *actions, u8 count);

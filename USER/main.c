@@ -580,13 +580,22 @@ int main(void)
                 s_place_skip_recover = Nav_ActionIsStore();  /* 暂存区只放不收 */
 
                 /* 粗加工区和第一轮暂存区：让摄像头找三个圆；
-                   第二轮暂存区圆被物料挡住，改发 MID2 只找 2 号物料；
+                   第二轮暂存区圆被上一轮物料挡住，改发 MID2<数字>，
+                   只找上一轮放在 2 号圆环上的那个物料来对位；
                    原料区抓物料时圆检测完全关掉，不占算力也不画多余的框 */
                 if ((s_place_skip_recover != 0U) && (s_place_round != 0U))
                 {
                     if ((s_ring_mode != 2U) || (Tick_Elapsed(s_ring_tick) >= 2000U))
                     {
-                        MaixCAM_SendString("MID2\n");
+                        char mid_cmd[8];
+                        mid_cmd[0] = 'M';
+                        mid_cmd[1] = 'I';
+                        mid_cmd[2] = 'D';
+                        mid_cmd[3] = '2';
+                        mid_cmd[4] = Place_Store2MaterialDigit();
+                        mid_cmd[5] = '\n';
+                        mid_cmd[6] = '\0';
+                        MaixCAM_SendString(mid_cmd);
                         s_ring_mode = 2U;
                         s_ring_tick = Tick_Get();
                     }
@@ -652,12 +661,26 @@ int main(void)
                 {
                     if (Grab_Task(&seq, actions, action_count) != 0U)
                     {
+                        s32 raw_fwd_mm = (s32)NAV_RAW_AFTER_GRAB_MM;
+
                         /* 抓取结束：通知摄像头停止识别并关闭补光灯 */
                         MaixCAM_SendString("RING_OFF\n");
                         s_ring_mode = 0U;
-                        if (NAV_RAW_AFTER_GRAB_MM != 0)
+
+                        /* 对位时向前(向下)走太多 -> 不再前移，避免压线 */
+                        if (s_grab_align_fwd_mm > (s32)NAV_RAW_SKIP_FWD_IF_ALIGN_MM)
                         {
-                            if (CarPID_DriveDistance((s32)NAV_RAW_AFTER_GRAB_MM,
+                            raw_fwd_mm = 0;
+                        }
+                        /* 对位时向上(后退)走太多 -> 抓完向下多走一段 */
+                        else if (s_grab_align_fwd_mm < -(s32)NAV_RAW_UP_EXTRA_THRESH_MM)
+                        {
+                            raw_fwd_mm += (s32)NAV_RAW_UP_EXTRA_FWD_MM;
+                        }
+
+                        if (raw_fwd_mm > 0)
+                        {
+                            if (CarPID_DriveDistance(raw_fwd_mm,
                                                      (s16)NAV_RAW_AFTER_GRAB_SPEED) != 0U)
                             {
                                 raw_fwd_state = 1U;
