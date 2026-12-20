@@ -866,8 +866,17 @@ static void KeySeq_DoAction(const SeqParams_t *p, const SeqAction_t *a)
         }
 
         case ACT_STEPPER1:
-            (void)Stepper_TurnRevs(STEPPER_AXIS_1, a->value, GRAB_STEP1_FREQ_HZ, 0);
+        {
+            u32 freq = GRAB_STEP1_FREQ_HZ;
+
+            /* 只有下降（负方向）大行程才降速防震；上升保持原来的快速 */
+            if (a->value <= -GRAB_STEP1_LONG_REVS)
+            {
+                freq = GRAB_STEP1_FREQ_LONG_HZ;
+            }
+            (void)Stepper_TurnRevs(STEPPER_AXIS_1, a->value, freq, 0);
             break;
+        }
 
         case ACT_STEPPER2:
             (void)Stepper_TurnRevs(STEPPER_AXIS_2, a->value, p->step_freq_hz, 0);
@@ -1391,7 +1400,6 @@ static u8 Grab_AlignTask(void)
     s32 step;
     s32 err;
     s16 spd;
-    float yaw_err;
 
     if (CarPID_GetState() == CARPID_RUNNING)
     {
@@ -1445,7 +1453,8 @@ static u8 Grab_AlignTask(void)
     /* 已经在死区附近：用抓取那套宽松停稳判据（12px/100ms）。
        识别框本身会抖几个像素，如果还按 4px 的“转盘检测”阈值，
        明明对在中心也会被一直判成“还在动”，永远不抓。 */
-    if (err <= GRAB_ALIGN_DEADBAND)
+    if ((Demo_Abs(ex) <= GRAB_ALIGN_DEADBAND_X) &&
+        (Demo_Abs(ey) <= GRAB_ALIGN_DEADBAND_Y))
     {
         if (Grab_Still(x, y) == 0U)
         {
@@ -1473,37 +1482,15 @@ static u8 Grab_AlignTask(void)
     s_align_last_err  = err;
     s_align_last_tick = Tick_Get();
 
+    /* 对位阶段不做原地转向：车头角度锁在 s_align_yaw，直行/横移时
+       由 CarPID 的航向环保持这个角度，只沿当前角度前后/左右平移。 */
+
     if (s_align_moves >= GRAB_ALIGN_MAX_MOVES)
     {
         Grab_RefSet(x, y);
         return 1U;                  /* 修正太多次，先干活，防止方向接反一直走 */
     }
     s_align_moves++;
-
-    /* 横移/直行时轮子打滑会把车头一点点带歪，几轮下来角度就不固定了。
-       偏得多就先原地转回对位开始时记下的角度，保证全程车头不变 */
-    if (CarPID_YawReady() != 0U)
-    {
-        yaw_err = s_align_yaw - CarPID_GetYaw();
-        while (yaw_err > 180.0f)  { yaw_err -= 360.0f; }
-        while (yaw_err < -180.0f) { yaw_err += 360.0f; }
-
-        if ((yaw_err > GRAB_ALIGN_YAW_TOL_DEG) ||
-            (yaw_err < -GRAB_ALIGN_YAW_TOL_DEG))
-        {
-            if (yaw_err > GRAB_ALIGN_YAW_MAX_DEG)
-            {
-                yaw_err = GRAB_ALIGN_YAW_MAX_DEG;
-            }
-            if (yaw_err < -GRAB_ALIGN_YAW_MAX_DEG)
-            {
-                yaw_err = -GRAB_ALIGN_YAW_MAX_DEG;
-            }
-            (void)CarPID_TurnAngle(yaw_err, GRAB_ALIGN_YAW_SPEED);
-            s_still_init = 0U;
-            return 0U;
-        }
-    }
 
     /* 误差明显变大（步子迈大了 / 过冲）才把增益减半；
        识别框抖动 1px 或误差持平不能减增益，否则几次就掉到 25% 越走越慢。 */
@@ -1550,6 +1537,11 @@ static u8 Grab_AlignTask(void)
             spd = (s16)GRAB_ALIGN_SPEED;
         }
     }
+
+    /* CarPID 距离环剩 CAR_PID_STOP_MM(5mm) 就直接判到位；
+       小误差时 step 只有 1~4mm 会被直接跳过、车根本不动，所以指令要先
+       补上这 5mm，实际走的距离才接近 step。 */
+    step += (s32)CAR_PID_STOP_MM;
 
     if (Demo_Abs(ey) >= Demo_Abs(ex))
     {
@@ -1750,7 +1742,12 @@ static u8 Grab_WaitBusy(void)
 {
     if (s_grab_axis == 1U)
     {
-        return (Stepper_IsBusy(STEPPER_AXIS_1) != 0U) ? 1U : 0U;
+        if (Stepper_IsBusy(STEPPER_AXIS_1) != 0U)
+        {
+            return 1U;
+        }
+        /* 1号轴上下来回停稳后再做下一动作，避免余振传到车架 */
+        return (Tick_Elapsed(s_grab_tick) < GRAB_STEPPER_SETTLE_MS) ? 1U : 0U;
     }
     if (s_grab_axis == 2U)
     {
@@ -1996,7 +1993,7 @@ u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
                 s_align_started   = 1U;
                 s_align_gain      = 100U;
                 s_align_have_last = 0U;
-                s_align_yaw       = CarPID_GetYaw();   /* 锁住车头方向，对位只平移 */
+                s_align_yaw       = CarPID_GetYaw();   /* 锁住车头方向，对位只平移不原地转 */
                 s_align_last_tick = Tick_Get();
                 s_grab_ref_ok     = 0U;
                 s_align_have_prev = 0U;
@@ -2517,7 +2514,7 @@ static const SeqAction_t s_place_ring2_actions[] =
 /* 圆环1的放置动作（当前顺序：圆环3之后） */
 static const SeqAction_t s_place_ring1_actions[] =
 {
-    { ACT_SERVO1,   119.0f },               /* 1号舵机 -> 119° */
+    { ACT_SERVO1,   118.0f },               /* 1号舵机 -> 118° */
     { ACT_STEPPER2, 1.1f },                 /* 步进2 +1.1 圈 */
     { ACT_STEPPER1, -4.28f },               /* 步进1 -4.28 圈 */
     { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
@@ -2529,7 +2526,7 @@ static const SeqAction_t s_place_ring1_actions[] =
 /* 圆环3的放置动作（当前顺序：圆环2之后） */
 static const SeqAction_t s_place_ring3_actions[] =
 {
-    { ACT_SERVO1,   30.0f },                /* 1号舵机 -> 30° */
+    { ACT_SERVO1,   27.0f },                /* 1号舵机 -> 27° */
     { ACT_STEPPER2, 1.9f },                 /* 步进2 +1.9 圈 */
     { ACT_STEPPER1, -4.28f },               /* 步进1 -4.28 圈 */
     { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
@@ -2539,38 +2536,38 @@ static const SeqAction_t s_place_ring3_actions[] =
 #define PLACE_RING3_ACTION_COUNT  ((u8)(sizeof(s_place_ring3_actions) / sizeof(s_place_ring3_actions[0])))
 
 /* ===== 第二轮暂存区专用放置表 =====
-   第一轮暂存区用的三张表原样复制过来的，内容和上面完全一样。
-   以后第二轮暂存区要单独调，直接改下面这三张，不影响第一轮和粗加工区。 */
-/* 圆环2：第二轮暂存区专用（第一轮那张表原样复制，可单独改） */
+   和第二轮暂存区以外的第一轮放置表保持完全一致（方便之后再单独改）：
+   步进1 用 -4.28 / +3.28 圈，不走第一轮的简化高度。 */
+/* 圆环2：第二轮暂存区专用（与第一轮完全一致，可单独改） */
 static const SeqAction_t s_place_store2_ring2_actions[] =
 {
     { ACT_SERVO1,   72.0f },                /* 1号舵机 -> 72° */
     { ACT_STEPPER1, -2.28f },               /* 步进1 -2.28 圈 */
     { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
-    { ACT_STEPPER1, 2.28f },                /* 步进1 +2.28 圈 */
+    { ACT_STEPPER1, 1.28f },                /* 步进1 +1.28 圈 */
 };
 #define PLACE_STORE2_RING2_ACTION_COUNT  ((u8)(sizeof(s_place_store2_ring2_actions) / sizeof(s_place_store2_ring2_actions[0])))
 
-/* 圆环1：第二轮暂存区专用（第一轮那张表原样复制，可单独改） */
+/* 圆环1：第二轮暂存区专用（与第一轮完全一致，可单独改） */
 static const SeqAction_t s_place_store2_ring1_actions[] =
 {
     { ACT_SERVO1,   119.0f },               /* 1号舵机 -> 119° */
     { ACT_STEPPER2, 1.1f },                 /* 步进2 +1.1 圈 */
     { ACT_STEPPER1, -2.28f },               /* 步进1 -2.28 圈 */
     { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
-    { ACT_STEPPER1, 2.28f },                /* 步进1 +2.28 圈 */
+    { ACT_STEPPER1, 1.28f },                /* 步进1 +1.28 圈 */
     { ACT_STEPPER2, -1.1f },                /* 步进2 -1.1 圈 */
 };
 #define PLACE_STORE2_RING1_ACTION_COUNT  ((u8)(sizeof(s_place_store2_ring1_actions) / sizeof(s_place_store2_ring1_actions[0])))
 
-/* 圆环3：第二轮暂存区专用（第一轮那张表原样复制，可单独改） */
+/* 圆环3：第二轮暂存区专用（与第一轮完全一致，可单独改） */
 static const SeqAction_t s_place_store2_ring3_actions[] =
 {
     { ACT_SERVO1,   30.0f },                /* 1号舵机 -> 30° */
     { ACT_STEPPER2, 1.9f },                 /* 步进2 +1.9 圈 */
     { ACT_STEPPER1, -2.28f },               /* 步进1 -2.28 圈 */
     { ACT_SERVO3,   40.0f },                /* 3号舵机 -> 40°（松开物料） */
-    { ACT_STEPPER1, 2.28f },                /* 步进1 +2.28 圈 */
+    { ACT_STEPPER1, 1.28f },                /* 步进1 +1.28 圈 */
     { ACT_STEPPER2, -1.9f },                /* 步进2 -1.9 圈 */
 };
 #define PLACE_STORE2_RING3_ACTION_COUNT  ((u8)(sizeof(s_place_store2_ring3_actions) / sizeof(s_place_store2_ring3_actions[0])))

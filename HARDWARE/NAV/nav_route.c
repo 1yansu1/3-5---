@@ -944,6 +944,22 @@ void Nav_Task(void)
                 /* 停靠点绝对偏移投影到本段：任何绕路路径最终都停到同一物理点 */
                 {
                     s32 dist_s = (s32)dist + (s32)s_runs[s_run_idx].adj_mm;
+
+                    /* 启停区2 第二轮暂存区回启停区2：前两段单独补长。
+                       现场看到的是 180° 后第一段向左、第二段向下；
+                       代码/地图方向分别是 下(dir=1) 和 右(dir=0)。 */
+                    if ((s_start_idx == 1U) && (stop->action == NAV_ACT_HOME))
+                    {
+                        if (s_runs[s_run_idx].dir == 1U)
+                        {
+                            dist_s += NAV_ZONE2_HOME_LEFT_EXTRA_MM;
+                        }
+                        else if (s_runs[s_run_idx].dir == 0U)
+                        {
+                            dist_s += NAV_ZONE2_HOME_DOWN_EXTRA_MM;
+                        }
+                    }
+
                     if (dist_s < 1) { dist_s = 1; }
                     if (dist_s > 65000) { dist_s = 65000; }
                     dist = (u16)dist_s;

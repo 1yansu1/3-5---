@@ -74,9 +74,13 @@
 
 /* 步进电机速度（Hz）。跑太快丢步/堵转就调小，太慢就调大 */
 #define GRAB_STEP_FREQ_HZ       12000U
-/* 1 号步进是竖直上下运动，快了整车的反作用力和俯仰会把车架震起来，
-   单独限速；2 号步进（水平/旋转）仍用上面的 12000。震就再往下调。 */
-#define GRAB_STEP1_FREQ_HZ      10000U
+/* 1 号步进是竖直上下运动，快了整车的反作用力和俯仰会把车架震起来。
+   分两档速度：短行程（抓取/取放小段）用正常速度节省时间；
+   大行程（>= GRAB_STEP1_LONG_REVS 圈，如放置/回收 3~4 圈）自动降速防抖车。
+   2 号步进（水平/旋转）仍用上面的 12000。 */
+#define GRAB_STEP1_FREQ_HZ       10000U  /* 1号步进短行程速度 */
+#define GRAB_STEP1_FREQ_LONG_HZ  6000U   /* 1号步进大行程降速后的速度，震就再降到 5000/4000 */
+#define GRAB_STEP1_LONG_REVS     2.0f    /* 行程 >= 这么多圈就按慢速走 */
 
 /* 上电时三个舵机的初始角 */
 #define GRAB_SERVO1_INIT_DEG    290.0f   /* 1 号舵机上电初始角 290°（PD12） */
@@ -88,8 +92,8 @@
 
 /* 视觉触发窗口：MaixCAM 目标中心进入这个范围才算到位
    （640x480 画面像素，原点在左上角） */
-#define VISION_TARGET_X         320      /* 对位纠正目标 X（与摄像头 MATERIAL_ALIGN_TX 一致） */
-#define VISION_TARGET_Y         260      /* 对位纠正目标 Y（与摄像头 MATERIAL_ALIGN_TY 一致） */
+#define VISION_TARGET_X         300      /* 对位纠正目标 X（与摄像头 MATERIAL_ALIGN_TX 一致） */
+#define VISION_TARGET_Y         300      /* 对位纠正目标 Y（与摄像头 MATERIAL_ALIGN_TY 一致） */
 #define VISION_TOL_X            15       /* X 允许误差 ±15 像素 */
 #define VISION_TOL_Y            10       /* Y 允许误差 ±10 像素 */
 
@@ -97,6 +101,8 @@
    步进动作内部是阻塞的，转完才返回，不需要额外等 */
 #define VISION_SERVO_GAP_FAST_MS 250U  /* 3号舵机只转 40~100 度，250ms 就到位 */
 #define VISION_SERVO_GAP_MS     350U
+/* 步进动作停稳后的额外等待，避免1号步进上下停住后的余振传到车架 */
+#define GRAB_STEPPER_SETTLE_MS  150U
 
 /* 动作表循环：前 4 下只跑一次，之后从第 5 下开始循环，共 3 轮 */
 #define SEQ_PASS_COUNT          3U
@@ -491,6 +497,10 @@
    原来是在“启停区2→二维码第一段”补 150mm，现在改成叠加到所有停靠点的
    目标偏移上（图上方为正 = y 减 150mm），换路时也保持同一个物理位置。 */
 #define NAV_ZONE2_QR_EXTRA_MM      150
+/* 启停区2 最后一站（第二轮暂存区 -> 回启停区2）前两段单独补长：
+   第一段代码方向向下(现场看向左) 补 LEFT，第二段代码向右(现场看向下) 补 DOWN。 */
+#define NAV_ZONE2_HOME_LEFT_EXTRA_MM   50
+#define NAV_ZONE2_HOME_DOWN_EXTRA_MM   50
 #define NAV_ZONE2_CW_EXTRA_DEG     0.0f    /* 测试：关闭启停区2专属顺时针补偿 */
 
 /* 每个点位默认停多久（ms）。原料区抓取 / 粗加工区对位会等动作完成，
@@ -520,7 +530,8 @@
 #define GRAB_STILL_PX          7       /* 坐标变化小于它算“没动”（像素）；4 太严，识别框抖 5~6px 会永远判成在动 */
 #define GRAB_STILL_MS          300U    /* 连续这么久、且期间有新的摄像头帧，没动 = 物料停稳；转盘是移动一会停一会，只能按静止物料纠正 */
 #define GRAB_STILL_FAST_MS     100U    /* 已经确认停过一次后，后续每步只要 100ms 没动就够；转盘一帧跳 8~10px 仍会被挡住 */
-#define GRAB_ALIGN_DEADBAND    2       /* 对准死区（像素）：水平和垂直偏差都 ≤2（约 0.6mm）才算对准 */
+#define GRAB_ALIGN_DEADBAND_X  7       /* 对准死区 X（像素）：|x - 目标| ≤7 才算对准 */
+#define GRAB_ALIGN_DEADBAND_Y  5       /* 对准死区 Y（像素）：|y - 目标| ≤5 才算对准 */
 #define GRAB_ALIGN_MM_PER_PX   0.30f   /* 1 像素约多少毫米：决定每步走多远，实车可微调 */
 #define GRAB_ALIGN_MAX_STEP_MM 40      /* 单次修正最大步长 mm */
 #define GRAB_ALIGN_MIN_STEP_MM 1       /* 单次修正最小步长 mm */
@@ -530,6 +541,8 @@
 #define GRAB_ALIGN_STRAFE_PCT  50      /* 横移（画面 y，偏上/偏下）步长和速度缩放：太小会慢，太大会冲过头 */
 #define GRAB_ALIGN_YAW_TOL_DEG 1.2f    /* 对位期间车头偏离超过它就先转回原角度 */
 #define GRAB_ALIGN_YAW_MAX_DEG 5.0f    /* 单次回正最大角度 */
+#define GRAB_ALIGN_YAW_REANCHOR_DEG 8.0f /* 航向差超过它当作陀螺漂移/跳变，直接以当前车头为新基准不再猛转 */
+#define GRAB_ALIGN_YAW_MAX_FIXES 3U    /* 一轮里最多原地回正几次，超了也重锚，防止追着漂移一直转 */
 #define GRAB_ALIGN_YAW_SPEED   100     /* 回正转速 mm/s（原地转） */
 #define GRAB_ARM_SETTLE_MS     400U    /* 舵机动作完再等这么久，机械臂彻底到位才允许对位 */
 #define GRAB_ALIGN_MAX_MOVES   10U     /* 最多修正这么多次，防止方向接反越走越远 */
@@ -552,19 +565,19 @@
 #define GRAB_AT_REF_STILL       1
 
 /* ---------- 粗加工区放置对位：三个带数字的圆（左=1，中=2，右=3） ---------- */
-#define PLACE_TARGET_X          300     /* 圆环对位目标 x（与摄像头 RING_ALIGN_TX 一致） */
-#define PLACE_TARGET_Y          229     /* 圆环对位目标 y */
+#define PLACE_TARGET_X          295     /* 圆环对位目标 x（与摄像头 RING_ALIGN_TX 一致） */
+#define PLACE_TARGET_Y          260     /* 圆环对位目标 y（与摄像头 RING_ALIGN_TY 一致） */
 #define PLACE_TOL_PX            1       /* x/y 对准允许误差，±1 像素内算到位 */
 #define PLACE_TILT_TOL_DEG      1.2f    /* 三圆连线水平角容差，放宽避免一直转 */
 #define PLACE_MM_PER_PX         0.15f   /* 像素 -> 毫米：再保守一点，避免一次走过头 */
 #define PLACE_MM_PER_PX_X       0.22f   /* 水平方向单独给一点，仍比 y 灵敏 */
-#define PLACE_STEP_MAX_MM_X     6       /* 水平方向单次最大步长 mm（10 -> 6，减小冲劲） */
-#define PLACE_STEP_MAX_MM       5       /* 单次平移最大步长 mm（8 -> 5） */
+#define PLACE_STEP_MAX_MM_X     15      /* 水平方向单次最大步长 mm */
+#define PLACE_STEP_MAX_MM       15      /* 单次平移最大步长 mm */
 #define PLACE_STEP_MIN_MM       1       /* 单次平移最小步长 mm（2 -> 1，末段更细） */
 #define PLACE_SPEED             45      /* 平移速度 mm/s（60 -> 45） */
 #define PLACE_SPEED_MIN         35      /* 小步时最低速度 mm/s（50 -> 35） */
 #define PLACE_TURN_GAIN         0.7f    /* 图像倾角 -> 车转角度的增益（1.0 -> 0.7） */
-#define PLACE_TURN_MAX_DEG      1.5f    /* 单次最大转角（3.0 -> 1.5，减小冲劲） */
+#define PLACE_TURN_MAX_DEG      3.0f    /* 单次最大转角（放大单次纠正幅度） */
 #define PLACE_TURN_MIN_DEG      0.2f    /* 单次最小转角（0.3 -> 0.2） */
 #define PLACE_TURN_SPEED        40      /* 原地转速度（60 -> 40） */
 #define PLACE_MAX_MOVES         500U    /* 连续纠正直到对准：上限只防跑飞 */

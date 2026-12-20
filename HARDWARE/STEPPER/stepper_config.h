@@ -434,6 +434,9 @@
  * 取大了会在一开始就堵转。听声音调：起步瞬间如果"嗡"一声不走，就往下调。
  */
 #define STEPPER_START_FREQ_HZ       3000U
+/* 轴1（机械臂上下）单独用更低起步频率和更长加速段，避免大行程启停抖车 */
+#define STEPPER_START_FREQ_AXIS1_HZ 1500U
+#define STEPPER_AXIS1_RAMP_MAX_REVS 2U
 
 /* 每隔多少毫秒重算一次频率。越小斜坡越平滑，但主循环占用越多 */
 #define STEPPER_RAMP_TICK_MS        2U
@@ -443,6 +446,6 @@
  * 因为加速段和减速段各自要占掉三分之一的行程，太短的运动根本铺不开斜坡，
  * 强行做反而会在还没升上去时就开始降。
  */
-#define STEPPER_RAMP_MIN_PULSES     600U
+#define STEPPER_RAMP_MIN_PULSES     200U
 
 #endif /* __STEPPER_CONFIG_H */

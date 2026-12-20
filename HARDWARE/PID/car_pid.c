@@ -129,6 +129,7 @@ static float s_yaw_start     = 0.0f;        /* 动作开始时的 yaw_cont */
 static float s_yaw_target    = 0.0f;        /* 直行时保持的航向 */
 static float s_prev_yaw      = 0.0f;        /* 上一个控制周期的 yaw，算角速度 */
 static u8    s_yaw_inited    = 0U;          /* 1 = s_yaw_cont 已经初始化 */
+static u8    s_yaw_have_base = 0U;          /* 1 = 连续 yaw 已有基准，掉线重连后接着累加 */
 static u8    s_yaw_ok        = 0U;          /* 1 = IMU 正常且融合已稳定 */
 static u8    s_next_yaw_valid = 0U;      /* 1 = 下一次启动用指定的目标航向 */
 static float s_next_yaw       = 0.0f;    /* 指定的目标航向（绝对 yaw） */
@@ -190,14 +191,21 @@ static void CarPID_UpdateYaw(void)
 
     if (s_yaw_inited == 0U)
     {
-        /* 上电第一次，或者中途 IMU 掉线又接回来：连续值从当前姿态重新起算。
-           如果此时正在直行，把航向目标也挪到当前姿态，免得重建的瞬间
-           车头被航向环猛地拽一下。 */
+        /* 上电第一次从当前姿态起算；中途 IMU 掉线又接回来时按上次 raw
+           增量续上，保持连续值不丢 360 度圈数，也不会突然跳一个角度。 */
+        if (s_yaw_have_base == 0U)
+        {
+            s_yaw_cont      = raw * CAR_PID_YAW_SCALE;
+            s_yaw_have_base = 1U;
+        }
+        else
+        {
+            s_yaw_cont += CarPID_Normalize180(raw - s_yaw_last_raw) * CAR_PID_YAW_SCALE;
+        }
         if ((s_state == CARPID_RUNNING) && (s_mode == CAR_MODE_DIST))
         {
-            s_yaw_target = raw * CAR_PID_YAW_SCALE;
+            s_yaw_target = s_yaw_cont;
         }
-        s_yaw_cont     = raw * CAR_PID_YAW_SCALE;
         s_yaw_last_raw = raw;
         s_yaw_inited   = 1U;
     }
@@ -1037,6 +1045,7 @@ void CarPID_Init(void)
     s_yaw_target   = 0.0f;
     s_prev_yaw     = 0.0f;
     s_yaw_inited   = 0U;
+    s_yaw_have_base = 0U;
     s_yaw_ok       = 0U;
     s_next_yaw_valid = 0U;
     s_turn_trim_deg  = 0.0f;

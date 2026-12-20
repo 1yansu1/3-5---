@@ -281,17 +281,15 @@ static void IMU_GyroOnFrame(float gz_dps, u32 frame_ms)
     if (dt > 200U)
     {
         /* 断帧太久：只同步时间戳，别把这一大段空白算进角度；
-           已激活时重新对齐到 Euler，避免回来的第一帧角度跳变。 */
+           不要重新对齐到 Euler！陀螺积分（0.985 比例）和模块 Euler 是两套
+           参考系，差会随转弯累计，重新对齐会让 yaw 突然跳几度，对位时车会
+           突然转头并停在新方向上。保持陀螺积分连续即可。 */
         s_gyro_last_ms = frame_ms;
         s_gyro_calib_sum = 0.0f;
         s_gyro_calib_ms = 0U;
         s_gyro_stat_sum = 0.0f;
         s_gyro_stat_ms = 0U;
-        if (s_gyro_yaw_active != 0U)
-        {
-            s_gyro_yaw_deg = g_imu.euler[2];
-            s_gyro_z_filt_dps = 0.0f;
-        }
+        s_gyro_z_filt_dps = 0.0f;
         return;
     }
     s_gyro_last_ms = frame_ms;
@@ -1446,7 +1444,10 @@ u8 IMU_IsReady(void)
 float IMU_GetYaw(void)
 {
 #if (IMU_USE_UART != 0)
-    if ((s_gyro_yaw_active != 0U) && (Tick_Elapsed(s_gyro_last_ms) <= 200U))
+    /* 陀螺激活后始终返回陀螺积分角度：断帧时宁可保持上一次角度，
+       也不要切回模块 Euler。两套角度参考系不同（陀螺有 0.985 比例），
+       来回切换会造成几度的航向跳变，直行/对位时车会被带歪。 */
+    if (s_gyro_yaw_active != 0U)
     {
         float y = s_gyro_yaw_deg;
         while (y > 180.0f)  { y -= 360.0f; }

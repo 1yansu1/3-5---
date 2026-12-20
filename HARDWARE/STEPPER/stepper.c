@@ -1049,6 +1049,15 @@ static u8 Stepper_RunRamped(StepperAxis_t axis, u8 positive, u32 steps,
         target_freq_hz = STEPPER_MAX_FREQ_HZ;
     }
 
+    /* 1 号轴（机械臂上下）用更低的起步频率，起步冲击小一点，避免把车架带抖 */
+    if (axis == STEPPER_AXIS_1)
+    {
+        if (start_freq_hz > STEPPER_START_FREQ_AXIS1_HZ)
+        {
+            start_freq_hz = STEPPER_START_FREQ_AXIS1_HZ;
+        }
+    }
+
     /* 目标比起步还低（或调用方传了很低的频率）-> 根本不需要加速 */
     if (start_freq_hz > target_freq_hz)
     {
@@ -1069,7 +1078,15 @@ static u8 Stepper_RunRamped(StepperAxis_t axis, u8 positive, u32 steps,
      * 长行程如果老老实实按三分之一去铺，光加速减速就要好几秒，纯属浪费。
      */
     accel_pulses = steps / 3U;
-    if (accel_pulses > STEP_PULSES_PER_REV)
+    if (axis == STEPPER_AXIS_1)
+    {
+        u32 ramp_max = STEP_PULSES_PER_REV * STEPPER_AXIS1_RAMP_MAX_REVS;
+        if (accel_pulses > ramp_max)
+        {
+            accel_pulses = ramp_max;
+        }
+    }
+    else if (accel_pulses > STEP_PULSES_PER_REV)
     {
         accel_pulses = STEP_PULSES_PER_REV;
     }
