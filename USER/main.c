@@ -410,7 +410,7 @@ int main(void)
             u8 ring;
 
             ring = s_place_order[s_test_place_idx];
-            s_place_servo2_deg = PLACE_SERVO2_DEG(s_test_place_idx);
+            // s_place_servo2_deg = PLACE_SERVO2_DEG(s_test_place_idx);   /* 2号舵机原放置逻辑已停用 */
 
             if (ring == 2U)
             {
@@ -447,7 +447,7 @@ int main(void)
             u8 ring;
 
             ring = s_place_order[s_test_recover_idx];
-            s_place_servo2_deg = PLACE_SERVO2_DEG(s_test_recover_idx);
+            // s_place_servo2_deg = PLACE_SERVO2_DEG(s_test_recover_idx);   /* 2号舵机原放置逻辑已停用 */
 
             if (ring == 2U)
             {
@@ -625,7 +625,7 @@ int main(void)
                         Servo_SetAngle(SERVO_3, 90.0f);
                         Servo_SetAngle(SERVO_2, GRAB_SERVO2_INIT_DEG);
                         s_servo2_deg       = GRAB_SERVO2_INIT_DEG;
-                        s_servo2_deg_valid = 0U;   /* 相对角度从 37 重新算 */
+                        s_servo2_deg_valid = 0U;   /* 相对角度从 200 重新算 */
                     }
 
                     /* 对位+放置完成后继续沿路线走（取料 / 暂存区 / 回启停区） */

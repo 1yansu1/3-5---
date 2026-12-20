@@ -84,7 +84,7 @@
 
 /* 上电时三个舵机的初始角 */
 #define GRAB_SERVO1_INIT_DEG    290.0f   /* 1 号舵机上电初始角 290°（PD12） */
-#define GRAB_SERVO2_INIT_DEG    37.0f   /* 2 号舵机上电初始角 37°（PD13） */
+#define GRAB_SERVO2_INIT_DEG    270.0f  /* 2 号舵机上电初始角 200°（PD13） */
 #define GRAB_SERVO3_INIT_DEG    30.0f
 /* 3 号舵机机械零位改到 15 度以后，夹紧动作统一按 15 度执行；
    动作表里原来的 0 度和 -10 度都会夹到 15 度，不用逐个改表。 */
@@ -606,13 +606,13 @@
 #define PLACE_STEPPER_SETTLE_MS 200U
 #define PLACE_TURN_DIR_INIT     (-1)    /* 倾角为正时先按这个方向转，反了自动翻 */
 #define PLACE_Y_DIR_INIT        (-1)    /* 上下（画面 y）纠正方向：实车反了就改这里 */
-#define PLACE_SERVO2_FIRST_DEG  17.0f   /* 第 2/3 个放置的基准：17° */
-#define PLACE_SERVO2_STEP_DEG   90.0f   /* 之后每后一个 +90° */ 
-#define PLACE_SERVO2_START_DEG  13.0f   /* 第一个放置的：2号舵机 13°（原来 17°） */
-/* 第 idx 个圆环对应的 2 号舵机角度：idx=0 用 15°，之后仍是 17+90*idx（107、197） */
-#define PLACE_SERVO2_DEG(idx) \
-    (((idx) == 0U) ? PLACE_SERVO2_START_DEG : \
-     (PLACE_SERVO2_FIRST_DEG + PLACE_SERVO2_STEP_DEG * (float)(idx)))
+// #define PLACE_SERVO2_FIRST_DEG  17.0f   /* 第 2/3 个放置的基准：17° */
+// #define PLACE_SERVO2_STEP_DEG   90.0f   /* 之后每后一个 +90° */ 
+// #define PLACE_SERVO2_START_DEG  13.0f   /* 第一个放置的：2号舵机 13°（原来 17°） */
+// /* 第 idx 个圆环对应的 2 号舵机角度：idx=0 用 15°，之后仍是 17+90*idx（107、197） */
+// #define PLACE_SERVO2_DEG(idx) \
+//     (((idx) == 0U) ? PLACE_SERVO2_START_DEG : \
+//      (PLACE_SERVO2_FIRST_DEG + PLACE_SERVO2_STEP_DEG * (float)(idx)))
 /* 默认顺序 2 -> 3 -> 1；第一轮用二维码第 2 组、第二轮用第 4 组覆盖 */
 #define PLACE_ORDER_COUNT  3U
 #define GRAB_RETURN_SPEED      180     /* 抓取转回原角度速度 mm/s */

@@ -1253,7 +1253,7 @@ static u8  s_place_last_axis;  /* 上一次做的是哪个轴：1=转角 2=y 3=x 0=还没做 */
 static float s_place_gain_y;   /* 实测的“像素 -> 毫米”（y 轴），越纠越准 */
 static float s_place_gain_x;   /* 实测的“像素 -> 毫米”（x 轴） */
 static float s_place_gain_ang; /* 实测的“图像角度 -> 车转角度” */
-static float s_place_servo2_deg = PLACE_SERVO2_FIRST_DEG; /* 当前放置顺序对应的2号舵机第二步角度 */
+// static float s_place_servo2_deg = PLACE_SERVO2_FIRST_DEG; /* 2号舵机原放置逻辑已停用 */
 static s32 s_place_last_step;  /* 上一次平移走了多少毫米 */
 static float s_place_last_turn;/* 上一次转了多少度 */
 static s16 s_place_still_x[3]; /* 判断画面停稳用的上一帧坐标 */
@@ -2354,7 +2354,7 @@ void Place_Reset(void)
     s_place_gain_y     = PLACE_MM_PER_PX;
     s_place_gain_x     = PLACE_MM_PER_PX_X;
     s_place_gain_ang   = PLACE_TURN_GAIN;
-    s_place_servo2_deg = PLACE_SERVO2_START_DEG;
+    // s_place_servo2_deg = PLACE_SERVO2_START_DEG;   /* 2号舵机原放置逻辑已停用 */
     s_place_last_step  = 0;
     s_place_last_turn  = 0.0f;
     s_place_still_init = 0U;
@@ -2682,10 +2682,11 @@ static void Place_DoAction(const SeqParams_t *p, const SeqAction_t *a)
     float delta;
 
     act = *a;
-    if (act.kind == ACT_SERVO2)
-    {
-        act.value = s_place_servo2_deg;   /* 按当前放置顺序覆盖2号舵机角度 */
-    }
+    // 2号舵机原放置角度覆盖逻辑已停用（新舵机另有用途）：
+    // if (act.kind == ACT_SERVO2)
+    // {
+    //     act.value = s_place_servo2_deg;
+    // }
 
     kind = act.kind;
     prev_ang   = 0.0f;
@@ -2917,7 +2918,7 @@ static u8 Place_RunSeqTask(const SeqParams_t *p, u8 skip_recover, u8 store2)
     if (s_place_seq_idx < PLACE_ORDER_COUNT)
     {
         ring = s_place_order[s_place_seq_idx];
-        s_place_servo2_deg = PLACE_SERVO2_DEG(s_place_seq_idx);
+        // s_place_servo2_deg = PLACE_SERVO2_DEG(s_place_seq_idx);   /* 2号舵机原放置逻辑已停用 */
         if (store2 != 0U)
         {
             if (ring == 2U)
@@ -2953,7 +2954,7 @@ static u8 Place_RunSeqTask(const SeqParams_t *p, u8 skip_recover, u8 store2)
     {
         ri   = (u8)(s_place_seq_idx - PLACE_ORDER_COUNT);
         ring = s_place_order[ri];
-        s_place_servo2_deg = PLACE_SERVO2_DEG(ri);
+        // s_place_servo2_deg = PLACE_SERVO2_DEG(ri);               /* 2号舵机原放置逻辑已停用 */
         if (ring == 2U)
         {
             done = Place_RunRecoverRing2Actions(p);
