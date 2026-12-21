@@ -541,6 +541,9 @@ int main(void)
         QR_Task();
         WheelX_Task();           /* 底盘步进：解析位置回包、轮询位置 */
         MaixCAM_Task();
+#if (RADAR_APP_ENABLE != 0)
+        Radar_AppTask();         /* 雷达协议轮询（NAV 分支也要调，否则扫描请求没人处理） */
+#endif
         Nav_Task();
 
         /* 车还在动就不刷屏：整屏 I2C 要几十毫秒，正好卡在转弯/刹车中间，
@@ -625,7 +628,7 @@ int main(void)
                         Servo_SetAngle(SERVO_3, 90.0f);
                         Servo_SetAngle(SERVO_2, GRAB_SERVO2_INIT_DEG);
                         s_servo2_deg       = GRAB_SERVO2_INIT_DEG;
-                        s_servo2_deg_valid = 0U;   /* 相对角度从 200 重新算 */
+                        s_servo2_deg_valid = 0U;   /* 相对角度从 270 重新算 */
                     }
 
                     /* 对位+放置完成后继续沿路线走（取料 / 暂存区 / 回启停区） */
@@ -666,6 +669,8 @@ int main(void)
                         /* 抓取结束：通知摄像头停止识别并关闭补光灯 */
                         MaixCAM_SendString("RING_OFF\n");
                         s_ring_mode = 0U;
+                        /* 串口屏在原料区显示过抓取调试信息，抓完恢复障碍方格显示 */
+                        Radar_AppRedrawResult();
 
                         /* 对位时向前(向下)走太多 -> 不再前移，避免压线 */
                         if (s_grab_align_fwd_mm > (s32)NAV_RAW_SKIP_FWD_IF_ALIGN_MM)

@@ -38,6 +38,7 @@ static const NavRect_t s_rects[] =
 #define NAV_TURN_COST   12U
 
 static u8  s_blocked[NAV_NODE_COUNT];
+static u8  s_radar_blocked[NAV_NODE_COUNT];   /* 雷达动态障碍（按 NAV_CLEAR_MM 膨胀后的格子） */
 static u16 s_g[NAV_NODE_COUNT];
 static u16 s_f[NAV_NODE_COUNT];
 static u16 s_parent[NAV_NODE_COUNT];
@@ -108,6 +109,8 @@ void Nav_BuildMap(void)
     s16 y;
     u16 n;
 
+    Nav_ClearRadarObstacles();
+
     for (cy = 0U; cy < NAV_GRID_H; cy++)
     {
         for (cx = 0U; cx < NAV_GRID_W; cx++)
@@ -136,9 +139,94 @@ void Nav_BuildMap(void)
     }
 }
 
+u8 Nav_IsRadarBlocked(u8 cx, u8 cy)
+{
+    if ((cx >= NAV_GRID_W) || (cy >= NAV_GRID_H))
+    {
+        return 1U;
+    }
+    return s_radar_blocked[nav_node(cx, cy)];
+}
+
+void Nav_ClearRadarObstacles(void)
+{
+    u16 i;
+
+    for (i = 0U; i < NAV_NODE_COUNT; i++)
+    {
+        s_radar_blocked[i] = 0U;
+    }
+}
+
+/* 雷达障碍坐标 -> 我们的 48x48 地图格子：障碍中心 NAV_CLEAR_MM 范围内的
+   格子都标成雷达障碍，保证车体中心经过时留出安全余量。 */
+void Nav_AddRadarObstacleMM(s16 x_mm, s16 y_mm)
+{
+    u8  cx;
+    u8  cy;
+    s16 px;
+    s16 py;
+    s16 dx;
+    s16 dy;
+
+    for (cy = 0U; cy < NAV_GRID_H; cy++)
+    {
+        py = (s16)((u16)cy * NAV_CELL_MM + NAV_CELL_MM / 2U);
+        dy = (s16)(py - y_mm);
+        if (dy < 0) { dy = (s16)(-dy); }
+        if (dy > NAV_CLEAR_MM)
+        {
+            continue;
+        }
+
+        for (cx = 0U; cx < NAV_GRID_W; cx++)
+        {
+            px = (s16)((u16)cx * NAV_CELL_MM + NAV_CELL_MM / 2U);
+            dx = (s16)(px - x_mm);
+            if (dx < 0) { dx = (s16)(-dx); }
+            if (dx <= NAV_CLEAR_MM)
+            {
+                s_radar_blocked[nav_node(cx, cy)] = 1U;
+            }
+        }
+    }
+}
+
+/* 把地图坐标里的一个矩形区域（x0..x1, y0..y1）直接标成雷达障碍：
+   格子中心落在矩形内的格子都封掉。调用方负责把安全余量算进 x0/y0/x1/y1。 */
+void Nav_AddRadarObstacleRectMM(s16 x0, s16 y0, s16 x1, s16 y1)
+{
+    u8  cx;
+    u8  cy;
+    s16 px;
+    s16 py;
+
+    for (cy = 0U; cy < NAV_GRID_H; cy++)
+    {
+        py = (s16)((u16)cy * NAV_CELL_MM + NAV_CELL_MM / 2U);
+        if ((py < y0) || (py > y1))
+        {
+            continue;
+        }
+
+        for (cx = 0U; cx < NAV_GRID_W; cx++)
+        {
+            px = (s16)((u16)cx * NAV_CELL_MM + NAV_CELL_MM / 2U);
+            if ((px >= x0) && (px <= x1))
+            {
+                s_radar_blocked[nav_node(cx, cy)] = 1U;
+            }
+        }
+    }
+}
+
 u8 Nav_IsBlocked(u8 cx, u8 cy)
 {
     if ((cx >= NAV_GRID_W) || (cy >= NAV_GRID_H))
+    {
+        return 1U;
+    }
+    if (s_radar_blocked[nav_node(cx, cy)] != 0U)
     {
         return 1U;
     }
@@ -262,7 +350,7 @@ u8 Nav_Plan(u8 sx, u8 sy, u8 gx, u8 gy, u8 start_dir)
     start = nav_node(sx, sy);
     goal  = nav_node(gx, gy);
 
-    if ((s_blocked[start] != 0U) || (s_blocked[goal] != 0U))
+    if ((Nav_IsBlocked(sx, sy) != 0U) || (Nav_IsBlocked(gx, gy) != 0U))
     {
         return 0U;
     }
@@ -314,7 +402,7 @@ u8 Nav_Plan(u8 sx, u8 sy, u8 gx, u8 gy, u8 start_dir)
 
             nb = nav_node((u8)nx, (u8)ny);
 
-            if ((s_blocked[nb] != 0U) || (s_closed[nb] != 0U))
+            if ((Nav_IsBlocked((u8)nx, (u8)ny) != 0U) || (s_closed[nb] != 0U))
             {
                 continue;
             }

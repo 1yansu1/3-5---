@@ -84,7 +84,7 @@
 
 /* 上电时三个舵机的初始角 */
 #define GRAB_SERVO1_INIT_DEG    290.0f   /* 1 号舵机上电初始角 290°（PD12） */
-#define GRAB_SERVO2_INIT_DEG    270.0f  /* 2 号舵机上电初始角 200°（PD13） */
+#define GRAB_SERVO2_INIT_DEG    270.0f  /* 2 号舵机上电初始角 270°（PD13） */
 #define GRAB_SERVO3_INIT_DEG    30.0f
 /* 3 号舵机机械零位改到 15 度以后，夹紧动作统一按 15 度执行；
    动作表里原来的 0 度和 -10 度都会夹到 15 度，不用逐个改表。 */
@@ -126,7 +126,7 @@
 #define RAW_MID_TURN_TEST       0    /* 先关掉原料区中点实验，恢复原来的动作流程 */
 
 /* 1 = 启用雷达例程；0 = 关闭（先跑全图，不接雷达） */
-#define RADAR_APP_ENABLE        0
+#define RADAR_APP_ENABLE        1
 
 /* 1 = 没接屏幕时，USART1 PA9 每 500ms 打印 IMU 状态；接屏幕前改 0 */
 #define IMU_DEBUG_TXT           0
@@ -383,6 +383,24 @@
 #define NAV_START_CX            44U
 #define NAV_START_CY            3U
 #define NAV_START_HEADING       180U
+/* 启停区1 起步斜走之后，原地逆时针转这个角度，用于雷达扫描（之后停止） */
+#define NAV_ZONE1_SCAN_TURN_DEG 135
+/* 雷达扫描流程（启停区1）：转 135° -> 舵机2 到 70° -> 扫描 -> 舵机2 回 270° -> 反转 45° 回到正常 90° 朝向 */
+#define NAV_RADAR_SCAN_SERVO_DEG   70.0f
+#define NAV_RADAR_STOW_SERVO_DEG   270.0f
+#define NAV_RADAR_SERVO_WAIT_MS    500U    /* 舵机转到扫描/收回角度的等待时间 */
+#define NAV_RADAR_SCAN_MS          10000U  /* 等待雷达扫描完成的超时时间(ms)，超时也收回舵机继续走 */
+/* 雷达方格扫描换算到我们 48x48 地图后，每个障碍方格四周再扩的安全余量(mm)。
+   默认 5x5 每格 480mm；100 既能离障碍远一点，又不会把旁边停靠点封掉。 */
+#define NAV_RADAR_GRID_CLEAR_MM    100
+/* 粗加工区放完/取完去暂存区，如果因为障碍物绕路导致第一段是朝上（现场向右）
+   且后续有向下的小段被停靠点偏移补偿截短，第一段会少走一点；这里单独多补 25mm。 */
+#define NAV_ROUGH_STORE_FIRST_EXTRA_MM  25
+#define NAV_ZONE1_RETURN_TURN_DEG  45      /* 扫描完反向转回 45°，回到原本转 90° 的位置 */
+/* 雷达扫描完这次反向 45° 转弯的单独补偿（单位：实际多转的角度，正值=多转）。
+   现有顺时针通用补偿按比例套到 45° 上仍会让这次少转约 2.54°；
+   实测 2.54/1.00/0.35 还会多转约 1~2°，先降到 -0.65（比 0.35 少转 1°）；还多转继续减小，少转就加大。 */
+#define NAV_SCAN_RETURN_EXTRA_DEG  (-0.65f)
 
 #define NAV_LINE_SPEED          700     /* 直行速度 mm/s（原 550，四轮闭环步进可以跑快） */
 /* 1 = 全程用横移/倒车代替 90 度转弯：车头保持当前任务角度，
@@ -629,6 +647,6 @@
    之后导航重新锚定，把被拧过的车头当成 0 度，后面的 90 度转弯和直行
    就全都跟着偏，而且每次漂多少不一样，转出来忽多忽少。
    抓取对位全程在锁车头（s_align_yaw），不回正也不会跑偏，所以默认关。 */
-#define GRAB_RETURN_ENABLE      1
+#define GRAB_RETURN_ENABLE      0
 
 #endif

@@ -2254,6 +2254,37 @@ u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
 }
 
 
+/* 没有 OLED 时也把抓取/对位状态发到串口屏 t0：
+   G:状态 \r C:摄像头状态 A修正次数 \r 目标坐标。
+   每 300ms 最多发一次，避免刷屏堵塞串口发送队列。 */
+static u32 s_grab_scr_tick = 0U;
+static char s_grab_scr[64];
+
+static void Grab_ShowScreen(const char *gs, const char *cam)
+{
+    s16 x = 0;
+    s16 y = 0;
+
+    if (Tick_Elapsed(s_grab_scr_tick) < 300U)
+    {
+        return;
+    }
+    s_grab_scr_tick = Tick_Get();
+
+    if (MaixCAM_HasTarget() != 0U)
+    {
+        MaixCAM_GetCoord(&x, &y);
+        (void)sprintf(s_grab_scr, "G:%s\\rC:%s A%02u\\r%d,%d",
+                      gs, cam, (unsigned)s_align_moves, (int)x, (int)y);
+    }
+    else
+    {
+        (void)sprintf(s_grab_scr, "G:%s\\rC:%s A%02u",
+                      gs, cam, (unsigned)s_align_moves);
+    }
+    USART1_SendTxt(s_grab_scr);
+}
+
 /* 抓取过程调试：NAV 模式下覆盖 OLED 第 4 行，只显示、不影响抓取逻辑。
    G:SET1/SET2/ARM/ALGN/WAIT/RUN/TURN/DONE = 抓取状态；
    C:NO = 摄像头掉线，C:0 = 在线但没目标，C:Y = 有目标；
@@ -2322,6 +2353,7 @@ void Grab_ShowDebug(void)
     buf[16] = '\0';
 
     OLED_IIC_ShowString(4, 1, buf);
+    Grab_ShowScreen(gs, cam);
 }
 
 

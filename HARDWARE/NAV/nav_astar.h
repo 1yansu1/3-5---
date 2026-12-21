@@ -39,4 +39,10 @@ u8  Nav_GetPathY(u16 i);
 /* 调试用：这个格子是不是障碍 */
 u8  Nav_IsBlocked(u8 cx, u8 cy);
 
+/* 雷达障碍：把雷达扫到的障碍场地坐标(mm)按车体安全余量标进 48x48 地图 */
+void Nav_ClearRadarObstacles(void);
+void Nav_AddRadarObstacleMM(s16 x_mm, s16 y_mm);
+void Nav_AddRadarObstacleRectMM(s16 x0, s16 y0, s16 x1, s16 y1);
+u8   Nav_IsRadarBlocked(u8 cx, u8 cy);
+
 #endif

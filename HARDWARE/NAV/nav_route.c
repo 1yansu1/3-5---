@@ -4,6 +4,8 @@
 #include "imu.h"
 #include "oled_i2c.h"
 #include "tick.h"
+#include "servo.h"
+#include "radar_app.h"
 #include "app_config.h"
 
 /* ËùÓÐ NAV_ ¿Éµ÷²ÎÊý£¨ËÙ¶È¡¢²¹³¥¡¢Í£¿¿Ê±¼ä¡¢Æð²½µã£©¶¼ÔÚ USER/app_config.h¡£ */
@@ -61,11 +63,11 @@ static NavStop_t s_route[] =
     { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, NAV_OFF_RAW1_X,   NAV_OFF_RAW1_Y},   /* Ô­ÁÏÇø */
     { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS, NAV_OFF_ROUGH1_X, NAV_OFF_ROUGH1_Y}, /* ´Ö¼Ó¹¤Çø */
     { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                  NAV_OFF_ROUGH1_X, NAV_OFF_ROUGH1_Y}, /* Ô­µØÈ¡ */
-    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, NAV_OFF_STORE1_X, NAV_OFF_STORE1_Y}, /* ÔÝ´æÇø */
+    {  7U, 26U, 270U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, NAV_OFF_STORE1_X, NAV_OFF_STORE1_Y}, /* ÔÝ´æÇø£¨²à±ß¶ÔÎ»£¬³µÍ·³¯ÉÏ£© */
     { 23U,  6U,   0U,   NAV_ACT_PICK_RAW,     NAV_ACTION_PAUSE_MS, NAV_OFF_RAW2_X,   NAV_OFF_RAW2_Y},   /* µÚ¶þÅúÔ­ÁÏÇø */
     { 23U, 41U, 180U,   NAV_ACT_PLACE_ROUGH,  NAV_ACTION_PAUSE_MS, NAV_OFF_ROUGH2_X, NAV_OFF_ROUGH2_Y}, /* µÚ¶þÅú´Ö¼Ó¹¤Çø */
     { 23U, 41U, 180U,   NAV_ACT_PICK_ROUGH,   0U,                  NAV_OFF_ROUGH2_X, NAV_OFF_ROUGH2_Y}, /* Ô­µØÈ¡ */
-    {  7U, 26U, 180U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, NAV_OFF_STORE2_X, NAV_OFF_STORE2_Y}, /* µÚ¶þÅúÔÝ´æÇø */
+    {  7U, 26U, 270U,   NAV_ACT_PLACE_STORE,  NAV_ACTION_PAUSE_MS, NAV_OFF_STORE2_X, NAV_OFF_STORE2_Y}, /* µÚ¶þÅúÔÝ´æÇø£¨²à±ß¶ÔÎ»£¬³µÍ·³¯ÉÏ£© */
     { 44U,  3U, 180U,   NAV_ACT_HOME,         NAV_HOME_PAUSE_MS,   NAV_OFF_HOME_X,   NAV_OFF_HOME_Y}    /* »ØÆôÍ£Çø 1 */
 };
 
@@ -116,6 +118,7 @@ typedef enum
     NAV_ST_FACE,
     NAV_ST_PAUSE,
     NAV_ST_QR_BACK,       /* ÆôÍ£Çø2£ºÉ¨Âëºó×ª»Øµ½´ïÊ±µÄ½Ç¶È */
+    NAV_ST_RADAR_SCAN,    /* ÆôÍ£Çø1£º×ª135¡ãºó¶æ»ú2µ½70¡ã£¬µÈÀ×´ïÉ¨Ãè */
     NAV_ST_HOME_FIX,      /* ÖÕµã£º°´²½½ø±àÂëÆ÷°Ñ³µÍ·»ØÕýµ½Æð²½½Ç¶È */
     NAV_ST_DONE,
     NAV_ST_ERROR
@@ -152,6 +155,11 @@ static float s_turn_verify_yaw0 = 0.0f; /* ¿ØÖÆÆ÷ÈÏÎª×ªÍêÄÇÒ»¿ÌµÄ yaw£¨Ð£Ñé»ù×¼£
 static u8  s_turn_verify_done_ref  = 0U; /* µ±Ç°ÕâÒ»×ªÊµ¼ÊÓÃµÄ»ù×¼·½Ê½ */
 static u8  s_turn_verify_use_gyro = 0U; /* 1 = ÕâÒ»×ªÓÃÍÓÂÝÒÇ¸´ºË£»90 ¶È²»ÓÃ */
 static u32 s_turn_verify_start = 0U;   /* ½øÈë¡°µÈÍ£ÎÈ¡±µÄÊ±¿Ì£¨×Ü³¬Ê±ÓÃ£© */
+static u8  s_radar_phase = 0U;         /* À×´ïÉ¨Ãè½×¶Î£º0´ý»ú 1µÈ¶æ»úµ½70¡ã 2µÈÉ¨Ãè 3µÈ¶æ»ú»Ø270¡ã */
+static u32 s_radar_tick = 0U;
+static u32 s_radar_start_tick = 0U;
+static u32 s_radar_retry_tick = 0U;
+static u8  s_radar_req = 0U;
 
 /*============================ ¶¯×÷Èë¿Ú ============================*/
 /* Ô­ÁÏÇø×¥È¡£ºÖÃ s_action_wait£¬main.c Ã¿È¦µ÷ Grab_Task()£»
@@ -394,6 +402,21 @@ static void Nav_ApplyStopOffset(const NavStop_t *stop)
         s_runs[v_idx].adj_mm = adj;
         s_off_y_mm = ty;
     }
+
+    /* ÔÝ´æÇø -> Ô­ÁÏÇø£¬Èç¹û 23 ºÅÓÐÕÏ°­£¬A* µÄÂ·¾¶ÊÇ¡¸ÉÏ 3 ¸ñ -> ÓÒ -> ÉÏ¡¹¡£
+       ³µÔÚÔÝ´æÇøÊµ¼ÊÎ»ÖÃÒÑ¾­ÒòÎªÍ£¿¿µãÆ«ÒÆ±È¸ñ×ÓÖÐÐÄ¿¿ÉÏ£¬²»ÐèÒªÔÙ×ßÄÇ 3 ¸ñ£»
+       °ÑµÚÒ»¶ÎÊúÖ±¾àÀë¸Ä³É 0£¬²¢°ÑÕâ 3 ¸ñ¾àÀë²¹µ½×îºóÒ»¶ÎÊúÖ±¶ÎÉÏ£¬
+       ±£Ö¤×îÖÕÍ£¿¿µã²»±ä£¬Ò²²»»áÏÈÍùÇ°¶à×ß 150mm ÔÙÓÒ×ª¡£ */
+    if ((stop->action == NAV_ACT_PICK_RAW) &&
+        (s_stop_idx > 0U) &&
+        (s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_STORE) &&
+        (s_run_count == 3U) &&
+        (s_runs[0].dir == 3U) && (s_runs[1].dir == 0U) && (s_runs[2].dir == 3U))
+    {
+        s32 skip_mm = (s32)s_runs[0].steps * (s32)NAV_CELL_MM;
+        s_runs[0].adj_mm = (s16)((s32)s_runs[0].adj_mm - skip_mm);
+        s_runs[2].adj_mm = (s16)((s32)s_runs[2].adj_mm + skip_mm);
+    }
 }
 
 /* ³¡µØ³¯Ïò£¨0=Í¼ÓÒ£¬90=Í¼ÏÂ£¬180=Í¼×ó£¬270=Í¼ÉÏ£¬Ë³Ê±ÕëÎªÕý£©
@@ -557,6 +580,11 @@ void Nav_Start(void)
     s_qr_back_ok      = 0U;
     s_qr_back_started = 0U;
     s_turn_verify_done_ref  = 0U;
+    s_radar_phase           = 0U;
+    s_radar_tick            = 0U;
+    s_radar_start_tick      = 0U;
+    s_radar_retry_tick      = 0U;
+    s_radar_req             = 0U;
 
     /* ¿ª»ú»ù×¼£ºÕâÒ»¿Ì³µÍ·³¯ NAV_START_HEADING£¬¼ÇÏÂ¶ÔÓ¦¾ø¶Ô yaw¡£ */
     s_yaw_ref_ok = 0U;
@@ -736,7 +764,21 @@ void Nav_Task(void)
                 {
                     /* Æð²½Ð±×ßÍê³É£º¼ÇÏÂ´ËÊ±×óÓÒÂÖ²î£¬×÷ÎªÖÕµã»ØÕý³µÍ·µÄ»ù×¼ */
                     CarPID_HomeMark();
-                    Nav_SetState(NAV_ST_PLAN);
+
+                    if (s_start_idx == 0U)
+                    {
+                        /* ÆôÍ£Çø1£ºÐ±×ßÖ®ºó²»°´Ô­Â·Ïß×ªÏò£¬¶øÊÇÄæÊ±Õë×ª
+                           NAV_ZONE1_SCAN_TURN_DEG(135¶È) ºóÍ£Ö¹£¨¸øÀ×´ïÉ¨ÃèÓÃ£©¡£
+                           ³¡µØ heading Ë³Ê±ÕëÎªÕý£¬ÄæÊ±Õë×ª½ÇÒª¼õ¡£ */
+                        s16 scan_h = (s16)(s_heading - (s16)NAV_ZONE1_SCAN_TURN_DEG);
+                        while (scan_h < 0)   { scan_h = (s16)(scan_h + 360); }
+                        while (scan_h >= 360){ scan_h = (s16)(scan_h - 360); }
+                        Nav_StartTurn(scan_h, NAV_ST_RADAR_SCAN);
+                    }
+                    else
+                    {
+                        Nav_SetState(NAV_ST_PLAN);
+                    }
                 }
             }
             else if ((cs == CARPID_TIMEOUT) ||
@@ -960,6 +1002,18 @@ void Nav_Task(void)
                         }
                     }
 
+                    /* ´Ö¼Ó¹¤Çø -> ÔÝ´æÇøÈÆÂ·£¨ÀýÈç 21 ºÅÓÐÕÏ°­£©Ê±£¬µÚÒ»¶Î³¯ÉÏ×ß
+                       £¨ÏÖ³¡¿´ÏòÓÒ£©»áÒòÎªºóÃæµÄ¶ÌÊúÖ±¶ÎÆ«ÒÆ²¹³¥±»½Ø¶Ì¶øÉÙ×ßÒ»µã£¬
+                       µÚÒ»¶Îµ¥¶À²¹ 25mm¡£ */
+                    if ((s_run_idx == 0U) &&
+                        (stop->action == NAV_ACT_PLACE_STORE) &&
+                        (s_stop_idx > 0U) &&
+                        (s_route[s_stop_idx - 1U].action == NAV_ACT_PICK_ROUGH) &&
+                        (s_runs[s_run_idx].dir == 3U))
+                    {
+                        dist_s += NAV_ROUGH_STORE_FIRST_EXTRA_MM;
+                    }
+
                     if (dist_s < 1) { dist_s = 1; }
                     if (dist_s > 65000) { dist_s = 65000; }
                     dist = (u16)dist_s;
@@ -1065,39 +1119,31 @@ void Nav_Task(void)
         case NAV_ST_FACE:
             if (cs != CARPID_RUNNING)
             {
-                /* ÔÝ´æÇø£ºµ½Î»ºó²»ÔÙÕû¶¨³µÍ·£¬Ö±½Ó½øÈëÊÓ¾õ¶ÔÎ» */
-                if (stop->action == NAV_ACT_PLACE_STORE)
-                {
-                    if (s_run_count > 0U)
-                    {
-                        s_heading = (s16)(s_runs[s_run_count - 1U].dir * 90U);
-                    }
-                    Nav_SetState(NAV_ST_PAUSE);
-                }
-                else
-                {
+                /* ËùÓÐÍ£¿¿µãÍ³Ò»×ªµ½Í£¿¿³¯Ïò¡£
+                   ÔÝ´æÇø³¯ÏòÊÇ 270¡ã£¨³µÍ·³¯ÉÏ£¬²à±ß»úÐµ±Û¶ÔÔÝ´æÇø£©£º
+                   ´Ó´Ö¼Ó¹¤Çø×ß½üÂ· 10-19-20-21-22 Ê±×îºóÒ»¶Î±¾À´¾ÍÊÇ³¯ÉÏ£¬
+                   ²»»á¶à×ª£»ÍòÒ»Â·¾¶ÈÆÔ¶¡¢×îºóÒ»¶Î·½Ïò²»Í¬£¬Ò²»á×ªµ½ 270¡ã¡£ */
 #if (NAV_USE_STRAFE == 0)
-                    /* ÆôÍ£Çø2£º½ø¶þÎ¬ÂëÎ»Ê±ÏÈ¼ÇÏÂµ±Ç°³µÍ·£¬É¨ÍêÂëÒª×ª»ØÕâ¸ö½Ç¶È */
-                    if ((s_start_idx == 1U) && (stop->action == NAV_ACT_QR))
-                    {
-                        s_qr_back_heading = s_heading;
-                        s_qr_back_ok      = 1U;
-                    }
-#endif
-                    s_turn_extra_deg = 0.0f;
-                    {
-                        s16 total = (s16)stop->heading - s_path_start_heading;
-
-                        while (total > 180)  { total -= 360; }
-                        while (total < -180) { total += 360; }
-
-                        if ((total > 135) || (total < -135))
-                        {
-                            s_turn_extra_deg = NAV_TURN_180_TRIM_DEG;
-                        }
-                    }
-                    Nav_StartTurn(stop->heading, NAV_ST_PAUSE);
+                /* ÆôÍ£Çø2£º½ø¶þÎ¬ÂëÎ»Ê±ÏÈ¼ÇÏÂµ±Ç°³µÍ·£¬É¨ÍêÂëÒª×ª»ØÕâ¸ö½Ç¶È */
+                if ((s_start_idx == 1U) && (stop->action == NAV_ACT_QR))
+                {
+                    s_qr_back_heading = s_heading;
+                    s_qr_back_ok      = 1U;
                 }
+#endif
+                s_turn_extra_deg = 0.0f;
+                {
+                    s16 total = (s16)stop->heading - s_path_start_heading;
+
+                    while (total > 180)  { total -= 360; }
+                    while (total < -180) { total += 360; }
+
+                    if ((total > 135) || (total < -135))
+                    {
+                        s_turn_extra_deg = NAV_TURN_180_TRIM_DEG;
+                    }
+                }
+                Nav_StartTurn(stop->heading, NAV_ST_PAUSE);
             }
             break;
 
@@ -1218,6 +1264,85 @@ void Nav_Task(void)
             }
             break;
 
+        case NAV_ST_RADAR_SCAN:
+            /* ÆôÍ£Çø1 À×´ïÉ¨ÃèÁ÷³Ì£º¶æ»ú2ÏÈºó×ª 70¡ã(É¨ÃèÎ») -> µÈÉ¨Ãè ->
+               ×ª 270¡ã(ÊÕ»Ø) -> ³µ·´Ïò×ª 45¡ã »Øµ½Ô­±¾ 90¡ã ³¯Ïò£¬È»ºóÍ£Ö¹¡£
+               À×´ïÉ¨Ãè´úÂëÒÔºó½ÓÔÚÕâÀï£¨°Ñ phase 2 µÄ¹Ì¶¨µÈ´ý»»³ÉÉ¨ÃèÍê³ÉÅÐ¶Ï£©¡£ */
+            if (s_radar_phase == 0U)
+            {
+                Servo_SetAngle(SERVO_2, NAV_RADAR_SCAN_SERVO_DEG);
+                s_radar_tick  = Tick_Get();
+                s_radar_phase = 1U;
+            }
+            else if (s_radar_phase == 1U)
+            {
+                if (Tick_Elapsed(s_radar_tick) >= NAV_RADAR_SERVO_WAIT_MS)
+                {
+                    s_radar_start_tick = Tick_Get();
+                    s_radar_retry_tick = s_radar_start_tick;
+                    s_radar_req        = 0U;
+                    s_radar_phase      = 2U;    /* ¿ªÊ¼ÇëÇóÀ×´ïÉ¨Ãè²¢µÈ½á¹û */
+                }
+            }
+            else if (s_radar_phase == 2U)
+            {
+                u8 finished = 0U;
+
+#if (RADAR_APP_ENABLE != 0)
+                if (s_radar_req == 0U)
+                {
+                    /* À×´ï»¹Ã» READY£ºÃ¿ 200ms ÖØÊÔÒ»´ÎÇëÇó£¬Ö±µ½³¬Ê± */
+                    if (Tick_Elapsed(s_radar_retry_tick) >= 200U)
+                    {
+                        s_radar_retry_tick = Tick_Get();
+                        if (Radar_AppRequestScan() != 0U)
+                        {
+                            s_radar_req = 1U;
+                            /* ´ÓÇëÇóÕæÕý±»½ÓÊÜ¿ªÊ¼ËãÉ¨Ãè³¬Ê±£¬¸ø 14 È¦ÁôÍêÕûÊ±¼ä */
+                            s_radar_start_tick = Tick_Get();
+                        }
+                    }
+                }
+                else if (Radar_AppScanFinished() != 0U)
+                {
+                    finished = 1U;
+                }
+#else
+                finished = (Tick_Elapsed(s_radar_start_tick) >= NAV_RADAR_SCAN_MS) ? 1U : 0U;
+#endif
+                if ((finished != 0U) ||
+                    (Tick_Elapsed(s_radar_start_tick) >= NAV_RADAR_SCAN_MS))
+                {
+#if (RADAR_APP_ENABLE != 0)
+                    if (finished == 0U)
+                    {
+                        Radar_AppScanAbort();
+                    }
+#endif
+                    /* É¨ÃèÍê³É»ò³¬Ê±£º¶æ»ú2ÊÕ»Ø 270¡ã */
+                    Servo_SetAngle(SERVO_2, NAV_RADAR_STOW_SERVO_DEG);
+                    s_radar_tick  = Tick_Get();
+                    s_radar_phase = 3U;
+                }
+            }
+            else
+            {
+                if (Tick_Elapsed(s_radar_tick) >= NAV_RADAR_SERVO_WAIT_MS)
+                {
+                    s16 back_h = (s16)(s_heading + (s16)NAV_ZONE1_RETURN_TURN_DEG);
+                    while (back_h >= 360) { back_h = (s16)(back_h - 360); }
+                    while (back_h < 0)    { back_h = (s16)(back_h + 360); }
+                    s_radar_phase = 0U;
+                    /* ·´Ïò×ª»Ø 45¡ã ºó¼ÌÐøÕý³£µ¼º½£¨È¥¶þÎ¬Âë -> ÍêÕûÅú´Î£©¡£
+                       CarPID ÄÚ²¿¶ÔÐ¡ÓÚ 90¡ã µÄ×ªÍä»á°´½Ç¶È±ÈÀýËõ·Å²¹³¥£¬
+                       ÕâÀï°ÑÊµ¼ÊÒª¶à×ªµÄ½Ç¶È»»Ëã³É´«¸ø CarPID µÄ²¹³¥Á¿¡£ */
+                    s_turn_extra_deg = (float)NAV_SCAN_RETURN_EXTRA_DEG
+                                     * 90.0f / (float)NAV_ZONE1_RETURN_TURN_DEG;
+                    Nav_StartTurn(back_h, NAV_ST_PLAN);
+                }
+            }
+            break;
+
         case NAV_ST_HOME_FIX:
             if (cs == CARPID_DONE)
             {
@@ -1255,6 +1380,7 @@ static const char *Nav_StateName(u8 st)
         case NAV_ST_FACE:       return "FACE";
         case NAV_ST_PAUSE:      return "STOP";
         case NAV_ST_QR_BACK:    return "BACK";
+        case NAV_ST_RADAR_SCAN: return "SCAN";
         case NAV_ST_HOME_FIX:   return "HOME";
         case NAV_ST_DONE:       return "DONE";
         default:                return "ERR ";
