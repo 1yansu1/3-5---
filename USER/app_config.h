@@ -348,7 +348,7 @@
 #define CAR_PID_TURN_CLOSED_MIN_DEG      2.5f    /* 小于此角度不做 IMU 闭环，只用编码器前馈（原 5.0） */
 #define CAR_PID_TURN_CLOSED_TOL_DEG      0.25f   /* 90° 收得更紧，减少最后停位误差 */
 #define CAR_PID_TURN_CLOSED_BIAS_DEG     (0.0f)   /* 不加通用偏置，统一误差用陀螺仪比例校准 */
-#define CAR_PID_TURN_CLOSED_BIAS_BIG_DEG (0.0f)   /* 测试：关闭 180° 少转补偿 */
+#define CAR_PID_TURN_CLOSED_BIAS_BIG_DEG (-0.5f)  /* 180°大角度补偿：负值=少转（实测180会多转零点几度，先补0.5°） */
 #define CAR_PID_TURN_CW_EXTRA_DEG       2.7f    /* 顺时针转弯单独少转一点（负值=多转，正值=少转）；配合 IMU_GYRO_Z_SCALE 一起调 */
 #define CAR_PID_TURN_CLOSED_MAX_ERR_DEG  12.0f   /* 30° 会放行 IMU 跳变，转弯偶发多转；收到 12°，正常编码器偏差仍能修 */
 #define CAR_PID_TURN_CLOSED_RATE_TOL_DPS 4.0f    /* 更低角速度才算停稳 */
@@ -399,8 +399,8 @@
 #define NAV_ZONE1_RETURN_TURN_DEG  45      /* 扫描完反向转回 45°，回到原本转 90° 的位置 */
 /* 雷达扫描完这次反向 45° 转弯的单独补偿（单位：实际多转的角度，正值=多转）。
    现有顺时针通用补偿按比例套到 45° 上仍会让这次少转约 2.54°；
-   实测 2.54/1.00/0.35 还会多转约 1~2°，先降到 -0.65（比 0.35 少转 1°）；还多转继续减小，少转就加大。 */
-#define NAV_SCAN_RETURN_EXTRA_DEG  (-0.65f)
+   实测 -0.05 略少、0.10 略多，取 0.03。 */
+#define NAV_SCAN_RETURN_EXTRA_DEG  0.03f
 
 #define NAV_LINE_SPEED          700     /* 直行速度 mm/s（原 550，四轮闭环步进可以跑快） */
 /* 1 = 全程用横移/倒车代替 90 度转弯：车头保持当前任务角度，
