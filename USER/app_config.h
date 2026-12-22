@@ -401,6 +401,13 @@
    现有顺时针通用补偿按比例套到 45° 上仍会让这次少转约 2.54°；
    实测 -0.05 略少、0.10 略多，取 0.03。 */
 #define NAV_SCAN_RETURN_EXTRA_DEG  0.03f
+/* 启停区2 雷达扫描流程：斜走 -> 逆时针转 45° -> 舵机2 到 70° 扫描 ->
+   舵机2 回 270° -> 顺时针转 135°（回到朝上 270°，正好对着二维码方向） -> 去二维码 */
+#define NAV_ZONE2_SCAN_TURN_DEG    45      /* 逆时针转角（度数，代码里做减法） */
+#define NAV_ZONE2_RETURN_TURN_DEG  135     /* 扫描完顺时针转角（度数，代码里做加法） */
+/* 启停区2这两脚转弯的单独补偿（单位：实际多转的角度，正值=多转，负值=少转） */
+#define NAV_ZONE2_SCAN_EXTRA_DEG    0.0f
+#define NAV_ZONE2_RETURN_EXTRA_DEG  -0.5f
 
 #define NAV_LINE_SPEED          700     /* 直行速度 mm/s（原 550，四轮闭环步进可以跑快） */
 /* 1 = 全程用横移/倒车代替 90 度转弯：车头保持当前任务角度，
@@ -422,6 +429,8 @@
 /* 二维码区 -> 原料区：第一段走完、转弯进入第二段（现场看往上去原料区）
    那一下 90° 转弯单独再少转一点（负值 = 少转）。 */
 #define NAV_QR_RAW_2ND_TURN_TRIM_DEG (0.0f)
+/* 第一轮暂存区 -> 原料区无绕路（先向上、再右转）时那一下 90° 转弯偏多，单独少转 0.7° */
+#define NAV_STORE_RAW_TURN_TRIM_DEG (-0.7f)
 
 /* 直线距离整体放大百分比：真车会打滑、实际走不到编码器算的距离，
    105 = 每段直线多走 5%。回启停区最后一段不加，免得顶墙。 */
@@ -467,6 +476,8 @@
    抓完物料后向下（前进方向）额外多走 NAV_RAW_UP_EXTRA_FWD_MM。 */
 #define NAV_RAW_UP_EXTRA_THRESH_MM   20
 #define NAV_RAW_UP_EXTRA_FWD_MM      30
+/* 对位位移超过 10mm 时开始按超出量微调抓完前移距离（10~20mm 之间线性扣减/增加） */
+#define NAV_RAW_ALIGN_TRIM_START_MM  10
 
 /* 起步先斜走一段（车头方向不变），然后照常走 A* 路线。
    NAV_START_DIAG_SIDE：0 = 车头左前方，1 = 车头右前方。 */

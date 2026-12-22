@@ -46,6 +46,8 @@ static u8 s_grid_ids[RADAR_CLIENT_MAX_GRID_IDS];
 static u8 s_grid_valid;
 static u8 s_stop_on_startup;
 static u8 s_stop_after_scan;
+static u8 s_want_zone = RADAR_APP_ZONE;
+static u8 s_zone_pending;
 static char s_screen_txt[160];
 static u8 s_screen_valid;
 
@@ -320,6 +322,8 @@ void Radar_AppInit(void)
     s_grid_valid  = 0U;
     s_stop_on_startup = 1U;
     s_stop_after_scan = 0U;
+    s_want_zone      = RADAR_APP_ZONE;
+    s_zone_pending   = 0U;
     memset(s_grid_ids, 0xFF, sizeof(s_grid_ids));
     s_screen_txt[0] = '\0';
     s_screen_valid  = 0U;
@@ -329,12 +333,46 @@ void Radar_AppInit(void)
     (void)RadarClient_RequestSelectZone(RADAR_APP_ZONE);
 }
 
+void Radar_AppSelectZone(u8 zone)
+{
+    if ((zone != RADAR_CLIENT_ZONE_1) && (zone != RADAR_CLIENT_ZONE_2))
+    {
+        return;
+    }
+    s_want_zone    = zone;
+    s_zone_pending = 1U;
+    /* 立即尝试提交；如果雷达正忙/未连接，Radar_AppTask 会继续重试 */
+    (void)RadarClient_RequestSelectZone(zone);
+    Nav_ClearRadarObstacles();
+    s_grid_valid = 0U;
+    s_grid_count = 0U;
+}
+
 void Radar_AppTask(void)
 {
     RadarClient_Poll();
 
+    /* 启停区1/2 切换：等雷达空闲时把选区请求发出去，直到确认选中目标区域 */
+    if (s_zone_pending != 0U)
+    {
+        radar_client_state_t st;
+
+        if (RadarClient_GetState(&st) != false)
+        {
+            if ((st.connected != false) && (st.ready != false) &&
+                (st.selected_zone == s_want_zone))
+            {
+                s_zone_pending = 0U;
+            }
+            else if (RadarClient_IsBusy() == false)
+            {
+                (void)RadarClient_RequestSelectZone(s_want_zone);
+            }
+        }
+    }
+
     /* 连上后先发一次 STOP，把雷达可能残留的持续扫描停掉；
-       全程只在启停区1 扫描那一次，扫完再发一次 STOP。 */
+       全程只在启停区扫描那一次，扫完再发一次 STOP。 */
     if ((s_stop_on_startup != 0U) && RadarClient_IsReady() &&
         (RadarClient_IsBusy() == false))
     {

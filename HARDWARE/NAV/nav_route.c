@@ -417,6 +417,20 @@ static void Nav_ApplyStopOffset(const NavStop_t *stop)
         s_runs[0].adj_mm = (s16)((s32)s_runs[0].adj_mm - skip_mm);
         s_runs[2].adj_mm = (s16)((s32)s_runs[2].adj_mm + skip_mm);
     }
+
+    /* 启停区2 第二轮暂存区 -> 回启停区2：绕开障碍物时 A* 可能给出
+       「上 2 格 -> 右 -> 下」路径，车在暂存区已经因为停靠点偏移靠上，
+       不需要先向前走那一小段。把第一段朝上距离消掉，并从最后一段朝下距离里扣掉，
+       保证最终停靠位置不变。 */
+    if ((s_start_idx == 1U) &&
+        (stop->action == NAV_ACT_HOME) &&
+        (s_run_count == 3U) &&
+        (s_runs[0].dir == 3U) && (s_runs[1].dir == 0U) && (s_runs[2].dir == 1U))
+    {
+        s32 skip_mm = (s32)s_runs[0].steps * (s32)NAV_CELL_MM;
+        s_runs[0].adj_mm = (s16)((s32)s_runs[0].adj_mm - skip_mm);
+        s_runs[2].adj_mm = (s16)((s32)s_runs[2].adj_mm - skip_mm);
+    }
 }
 
 /* 场地朝向（0=图右，90=图下，180=图左，270=图上，顺时针为正）
@@ -765,19 +779,26 @@ void Nav_Task(void)
                     /* 起步斜走完成：记下此时左右轮差，作为终点回正车头的基准 */
                     CarPID_HomeMark();
 
-                    if (s_start_idx == 0U)
                     {
-                        /* 启停区1：斜走之后不按原路线转向，而是逆时针转
-                           NAV_ZONE1_SCAN_TURN_DEG(135度) 后停止（给雷达扫描用）。
+                        /* 斜走之后先去雷达扫描位：
+                           启停区1：逆时针 135°；启停区2：逆时针 45°。
                            场地 heading 顺时针为正，逆时针转角要减。 */
-                        s16 scan_h = (s16)(s_heading - (s16)NAV_ZONE1_SCAN_TURN_DEG);
+                        s16 scan_turn = (s_start_idx == 0U)
+                                      ? (s16)NAV_ZONE1_SCAN_TURN_DEG
+                                      : (s16)NAV_ZONE2_SCAN_TURN_DEG;
+                        s16 scan_h = (s16)(s_heading - scan_turn);
                         while (scan_h < 0)   { scan_h = (s16)(scan_h + 360); }
                         while (scan_h >= 360){ scan_h = (s16)(scan_h - 360); }
+                        if (s_start_idx == 0U)
+                        {
+                            s_turn_extra_deg = 0.0f;
+                        }
+                        else
+                        {
+                            s_turn_extra_deg = (float)NAV_ZONE2_SCAN_EXTRA_DEG
+                                             * 90.0f / (float)NAV_ZONE2_SCAN_TURN_DEG;
+                        }
                         Nav_StartTurn(scan_h, NAV_ST_RADAR_SCAN);
-                    }
-                    else
-                    {
-                        Nav_SetState(NAV_ST_PLAN);
                     }
                 }
             }
@@ -862,6 +883,16 @@ void Nav_Task(void)
                 else if ((s_stop_idx == 1U) && (s_run_idx == 1U))
                 {
                     s_turn_extra_deg = NAV_QR_RAW_2ND_TURN_TRIM_DEG;
+                }
+                /* 第一轮暂存区 -> 原料区（无绕路：先向上再右转）那一下 90° 转弯少转 0.7° */
+                else if ((s_run_idx == 1U) &&
+                         (stop->action == NAV_ACT_PICK_RAW) &&
+                         (s_stop_idx > 0U) &&
+                         (s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_STORE) &&
+                         (s_run_count == 2U) &&
+                         (s_runs[0].dir == 3U) && (s_runs[1].dir == 0U))
+                {
+                    s_turn_extra_deg = NAV_STORE_RAW_TURN_TRIM_DEG;
                 }
 
                 Nav_StartTurn(target, NAV_ST_DRIVE);
@@ -1265,8 +1296,8 @@ void Nav_Task(void)
             break;
 
         case NAV_ST_RADAR_SCAN:
-            /* 启停区1 雷达扫描流程：舵机2先后转 70°(扫描位) -> 等扫描 ->
-               转 270°(收回) -> 车反向转 45° 回到原本 90° 朝向，然后停止。
+            /* 启停区1/2 雷达扫描流程：舵机2转 70°(扫描位) -> 等扫描 ->
+               转 270°(收回) -> 转回正常行进朝向（区1:顺45°，区2:顺135°）继续导航。
                雷达扫描代码以后接在这里（把 phase 2 的固定等待换成扫描完成判断）。 */
             if (s_radar_phase == 0U)
             {
@@ -1329,15 +1360,24 @@ void Nav_Task(void)
             {
                 if (Tick_Elapsed(s_radar_tick) >= NAV_RADAR_SERVO_WAIT_MS)
                 {
-                    s16 back_h = (s16)(s_heading + (s16)NAV_ZONE1_RETURN_TURN_DEG);
+                    s16 ret_turn = (s_start_idx == 0U)
+                                 ? (s16)NAV_ZONE1_RETURN_TURN_DEG
+                                 : (s16)NAV_ZONE2_RETURN_TURN_DEG;
+                    float ret_extra = (s_start_idx == 0U)
+                                    ? (float)NAV_SCAN_RETURN_EXTRA_DEG
+                                    : (float)NAV_ZONE2_RETURN_EXTRA_DEG;
+                    float trim_scale;
+                    s16 back_h = (s16)(s_heading + ret_turn);
                     while (back_h >= 360) { back_h = (s16)(back_h - 360); }
                     while (back_h < 0)    { back_h = (s16)(back_h + 360); }
                     s_radar_phase = 0U;
-                    /* 反向转回 45° 后继续正常导航（去二维码 -> 完整批次）。
+                    /* 扫描完转回正常行进朝向（启停区1顺时针45°、启停区2顺时针135°），
+                       然后继续正常导航（去二维码 -> 完整批次）。
                        CarPID 内部对小于 90° 的转弯会按角度比例缩放补偿，
                        这里把实际要多转的角度换算成传给 CarPID 的补偿量。 */
-                    s_turn_extra_deg = (float)NAV_SCAN_RETURN_EXTRA_DEG
-                                     * 90.0f / (float)NAV_ZONE1_RETURN_TURN_DEG;
+                    trim_scale = (ret_turn < 90) ? ((float)ret_turn / 90.0f) : 1.0f;
+                    if (trim_scale < 0.01f) { trim_scale = 0.01f; }
+                    s_turn_extra_deg = ret_extra / trim_scale;
                     Nav_StartTurn(back_h, NAV_ST_PLAN);
                 }
             }

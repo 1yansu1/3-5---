@@ -677,10 +677,20 @@ int main(void)
                         {
                             raw_fwd_mm = 0;
                         }
+                        /* 对位时向下超过 10mm 但不到 20mm：超过多少，抓完的 50mm 就少走多少 */
+                        else if (s_grab_align_fwd_mm > (s32)NAV_RAW_ALIGN_TRIM_START_MM)
+                        {
+                            raw_fwd_mm -= (s_grab_align_fwd_mm - (s32)NAV_RAW_ALIGN_TRIM_START_MM);
+                        }
                         /* 对位时向上(后退)走太多 -> 抓完向下多走一段 */
                         else if (s_grab_align_fwd_mm < -(s32)NAV_RAW_UP_EXTRA_THRESH_MM)
                         {
                             raw_fwd_mm += (s32)NAV_RAW_UP_EXTRA_FWD_MM;
+                        }
+                        /* 另一侧同理：对位向上超过 10mm 但不到 20mm，超过多少就多走多少 */
+                        else if (s_grab_align_fwd_mm < -(s32)NAV_RAW_ALIGN_TRIM_START_MM)
+                        {
+                            raw_fwd_mm += ((-s_grab_align_fwd_mm) - (s32)NAV_RAW_ALIGN_TRIM_START_MM);
                         }
 
                         if (raw_fwd_mm > 0)
@@ -727,6 +737,9 @@ int main(void)
                 s_place_round = 0U;
                 raw_fwd_state = 0U;
                 Nav_SelectZone(NAV_ZONE_2);   /* PE1：从启停区 2 出发 */
+#if (RADAR_APP_ENABLE != 0)
+                Radar_AppSelectZone(2U);      /* 雷达也切到启停区2 */
+#endif
                 Nav_Start();
             }
             Nav_Show();
@@ -755,6 +768,9 @@ int main(void)
                 s_place_round = 0U;
                 raw_fwd_state = 0U;
                 Nav_SelectZone(NAV_ZONE_1);   /* K1：从启停区 1 出发 */
+#if (RADAR_APP_ENABLE != 0)
+                Radar_AppSelectZone(1U);      /* 雷达切回启停区1 */
+#endif
                 Nav_Start();
             }
 
