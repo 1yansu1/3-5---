@@ -869,8 +869,12 @@ static void KeySeq_DoAction(const SeqParams_t *p, const SeqAction_t *a)
         {
             u32 freq = GRAB_STEP1_FREQ_HZ;
 
-            /* 只有下降（负方向）大行程才降速防震；上升保持原来的快速 */
-            if (a->value <= -GRAB_STEP1_LONG_REVS)
+            /* 上升用 11000Hz；下降时大行程才降速防震，短行程保持 10000Hz */
+            if (a->value > 0.0f)
+            {
+                freq = GRAB_STEP1_FREQ_UP_HZ;
+            }
+            else if (a->value <= -GRAB_STEP1_LONG_REVS)
             {
                 freq = GRAB_STEP1_FREQ_LONG_HZ;
             }
@@ -1197,6 +1201,15 @@ typedef enum
 } GrabState_t;
 
 static u8  s_grab_state = GRAB_IDLE;
+/* 原料区抓取舵机缓动状态：由 TIM7 的 1ms 中断驱动更新，避免主循环慢导致一卡一卡 */
+static volatile u8    s_grab_srv_active = 0U;
+static volatile u8    s_grab_srv_id = 0U;
+static volatile float s_grab_srv_from = 0.0f;
+static volatile float s_grab_srv_to = 0.0f;
+static volatile u32   s_grab_srv_tick = 0U;
+static volatile u32   s_grab_srv_dur_ms = 0U;
+static u8             s_grab_srv_wait_gap = 0U;  /* 主循环：缓动刚完成要重新开始算停稳间隔 */
+static void Grab_ServoStep1ms(void);
 static u8  s_grab_openloop;   /* 1 = 测试模式：跳过视觉对位/切目标等待，动作表连续跑 */
 static u8  s_grab_seg;          /* 0/1/2 = 第几段 */
 static u8  s_grab_idx;          /* 当前动作下标 */
@@ -1281,6 +1294,7 @@ static u32 s_align_tick;       /* 发完 ALL 的等待计时 */
 static u32 s_align_all_tick;   /* ALL 重发计时，防丢 */
 static u32 s_arm_settle_tick;  /* 舵机动作完的稳定计时 */
 static float s_align_yaw;      /* 对位开始时记下的车头方向：整个过程不转向 */
+static u8    s_align_yaw_fixes;   /* 对位期间原地回正次数 */
 s32 s_grab_align_fwd_mm = 0;    /* 原料区对位期间沿车头向前的净位移(mm，向前为正)：抓完判断是否跳过前移 */
 static float s_grab_yaw;          /* 抓取前记下的车头角度 */
 static u8    s_grab_yaw_ok;       /* 1 = 记下的角度有效 */
@@ -1346,6 +1360,14 @@ void Grab_Reset(void)
     s_switch_frames     = 0U;
     s_switch_cmd_tick   = 0U;
     s_turn_back_started = 0U;
+    s_grab_srv_active = 0U;
+    s_grab_srv_id     = 0U;
+    s_grab_srv_from   = 0.0f;
+    s_grab_srv_to     = 0.0f;
+    s_grab_srv_tick   = 0U;
+    s_grab_srv_dur_ms = 0U;
+    s_grab_srv_wait_gap = 0U;
+    Tick_Set1msHook(Grab_ServoStep1ms);
 }
 
 /* 物料是否已经停稳：坐标连续 GRAB_STILL_MS 没有明显变化 */
@@ -1487,6 +1509,36 @@ static u8 Grab_AlignTask(void)
         s_align_have_last = 1U;
         s_align_last_err  = err;
         s_align_last_tick = Tick_Get();
+
+        /* 位置位完成后如果车头偏离了对位开始角度，
+           先用小角度原地转回再抓；别让车头歪着歪着把物料走了。 */
+        {
+            float dyaw = s_align_yaw - CarPID_GetYaw();
+
+            while (dyaw > 180.0f)  { dyaw -= 360.0f; }
+            while (dyaw < -180.0f) { dyaw += 360.0f; }
+
+            if ((dyaw > GRAB_ALIGN_YAW_REANCHOR_DEG) ||
+                (dyaw < -GRAB_ALIGN_YAW_REANCHOR_DEG))
+            {
+                s_align_yaw = CarPID_GetYaw();
+            }
+            else if (((dyaw > GRAB_ALIGN_YAW_TOL_DEG) ||
+                      (dyaw < -GRAB_ALIGN_YAW_TOL_DEG)) &&
+                     (s_align_yaw_fixes < GRAB_ALIGN_YAW_MAX_FIXES))
+            {
+                if (dyaw > GRAB_ALIGN_YAW_MAX_DEG)  { dyaw = GRAB_ALIGN_YAW_MAX_DEG; }
+                if (dyaw < -GRAB_ALIGN_YAW_MAX_DEG) { dyaw = -GRAB_ALIGN_YAW_MAX_DEG; }
+
+                if (CarPID_TurnAngleFine(dyaw, (s16)GRAB_ALIGN_YAW_SPEED) != 0U)
+                {
+                    s_align_yaw_fixes++;
+                    s_still_init = 0U;
+                    return 0U;
+                }
+            }
+        }
+
         Grab_RefSet(x, y);          /* 对准点就是之后的抓取触发点 */
         return 1U;                  /* 对准了 */
     }
@@ -1721,6 +1773,34 @@ static u8 Grab_AtRefPoint(void)
 
 
 
+/* 原料区舵机缓动：由 TIM7 每 1ms 调用一次，按 smoothstep 曲线平滑改角度，
+   这样不会受主循环 OLED / 串口刷新影响，也不会一卡一卡。 */
+static void Grab_ServoStep1ms(void)
+{
+    u32 elapsed;
+    float u;
+    float p;
+    float ang;
+
+    if (s_grab_srv_active == 0U)
+    {
+        return;
+    }
+
+    elapsed = Tick_Elapsed(s_grab_srv_tick);
+    if (elapsed >= s_grab_srv_dur_ms)
+    {
+        Servo_SetAngle((ServoId_t)s_grab_srv_id, s_grab_srv_to);
+        s_grab_srv_active = 0U;
+        return;
+    }
+
+    u = (float)elapsed / (float)s_grab_srv_dur_ms;
+    p = u * u * (3.0f - 2.0f * u);
+    ang = s_grab_srv_from + (s_grab_srv_to - s_grab_srv_from) * p;
+    Servo_SetAngle((ServoId_t)s_grab_srv_id, ang);
+}
+
 /* 执行一条动作：步进要等转完，舵机要等 VISION_SERVO_GAP_MS */
 static void Grab_DoAction(const SeqParams_t *p, const SeqAction_t *a)
 {
@@ -1729,7 +1809,75 @@ static void Grab_DoAction(const SeqParams_t *p, const SeqAction_t *a)
 
     prev3 = Servo_GetAngle(SERVO_3);   /* 动作前的角度，用来按转角给等待时间 */
     kind  = a->kind;
-    KeySeq_DoAction(p, a);
+
+    if ((kind == ACT_SERVO1) || (kind == ACT_SERVO2) ||
+        (kind == ACT_SERVO2_REL) || (kind == ACT_SERVO3))
+    {
+        u8    id;
+        float target;
+        float from;
+        float d;
+
+        target = a->value;
+        if (kind == ACT_SERVO1)
+        {
+            id = (u8)SERVO_1;
+        }
+        else if (kind == ACT_SERVO2)
+        {
+            id = (u8)SERVO_2;
+            s_servo2_deg = target;
+            s_servo2_deg_valid = 1U;
+        }
+        else if (kind == ACT_SERVO2_REL)
+        {
+            id = (u8)SERVO_2;
+            if (s_servo2_deg_valid == 0U)
+            {
+                s_servo2_deg = p->servo2_init_deg;
+                s_servo2_deg_valid = 1U;
+            }
+            target = s_servo2_deg + a->value;
+            s_servo2_deg = target;
+        }
+        else
+        {
+            id = (u8)SERVO_3;
+            if (target < GRAB_SERVO3_CLOSE_DEG)
+            {
+                target = GRAB_SERVO3_CLOSE_DEG;
+            }
+        }
+
+        from = Servo_GetAngle((ServoId_t)id);
+        d = target - from;
+        if (d < 0.0f) { d = -d; }
+
+        s_grab_srv_id   = id;
+        s_grab_srv_from = from;
+        s_grab_srv_to   = target;
+        if ((d < 0.5f) || (GRAB_SERVO_SLEW_DPS <= 0.0f))
+        {
+            Servo_SetAngle((ServoId_t)id, target);
+            s_grab_srv_active = 0U;
+        }
+        else
+        {
+            s_grab_srv_dur_ms = (u32)(d * 1000.0f / GRAB_SERVO_SLEW_DPS);
+            if (s_grab_srv_dur_ms < 50U)
+            {
+                s_grab_srv_dur_ms = 50U;
+            }
+            s_grab_srv_tick   = Tick_Get();
+            s_grab_srv_active = 1U;
+            s_grab_srv_wait_gap = 1U;
+            Servo_SetAngle((ServoId_t)id, from);
+        }
+    }
+    else
+    {
+        KeySeq_DoAction(p, a);
+    }
 
     s_grab_tick = Tick_Get();
     s_grab_busy = 1U;
@@ -1783,6 +1931,15 @@ static u8 Grab_WaitBusy(void)
         return (Stepper_IsBusy(STEPPER_AXIS_2) != 0U) ? 1U : 0U;
     }
 
+    if (s_grab_srv_active != 0U)
+    {
+        return 1U;                  /* 舵机还在缓动 */
+    }
+    if (s_grab_srv_wait_gap != 0U)
+    {
+        s_grab_srv_wait_gap = 0U;
+        s_grab_tick = Tick_Get();   /* 缓动刚结束，从这一刻开始算停稳等待 */
+    }
     return (Tick_Elapsed(s_grab_tick) < s_grab_servo_gap_ms) ? 1U : 0U;
 }
 
@@ -2023,6 +2180,7 @@ u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
                 s_align_gain      = 100U;
                 s_align_have_last = 0U;
                 s_align_yaw       = CarPID_GetYaw();   /* 锁住车头方向，对位只平移不原地转 */
+                s_align_yaw_fixes = 0U;
                 s_grab_align_fwd_mm = 0;
                 s_align_last_tick = Tick_Get();
                 s_grab_ref_ok     = 0U;
@@ -2484,9 +2642,9 @@ SeqAction_t actions[] =
     { ACT_STEPPER1, +1.0f },   /* 第 7 条：电机 1 回升到下降前（抵消第 5 条） */
     { ACT_SERVO1,   298.0f },  /* 第 8 条：1 号舵机 -> 298° */
     { ACT_STEPPER2, -2.0f },   /* 第 9 条：步进电机 2 反转 2.0 圈 */
-    { ACT_STEPPER1, -1.0f },   /* 第 10 条：步进电机 1 反转 1.0 圈 */
+    { ACT_STEPPER1, -0.8f },   /* 第 10 条：步进电机 1 反转 0.8 圈 */
     { ACT_SERVO3,   55.0f },   /* 第 11 条：3 号舵机 -> 55° */
-    { ACT_STEPPER1, +1.0f },   /* 第 12 条：电机 1 回升到第 10 条下降前 */
+    { ACT_STEPPER1, +0.8f },   /* 第 12 条：电机 1 回升到第 10 条下降前 */
     { ACT_STEPPER2, +2.0f },   /* 第 13 条：电机 2 回到原来的角度（抵消第 9 条的 -2.0） */
     { ACT_SERVO1,   68.0f },   /* 第 14 条：1 号舵机 -> 68° */
 //    { ACT_SERVO2_REL, +90.0f },/* 第 15 条：2 号舵机 +90°（跑完发 001_OK，等第 2 个目标） */
@@ -2495,9 +2653,9 @@ SeqAction_t actions[] =
     { ACT_STEPPER1, +1.0f },   /* 第 18 条：电机 1 回升 +1.0 圈（抵消第 16 条） */
     { ACT_SERVO1,   265.0f },  /* 第 19 条：1 号舵机 -> 265° */
     { ACT_STEPPER2, -1.8f },   /* 第 20 条：步进电机 2 反转 1.8 圈 */
-    { ACT_STEPPER1, -1.0f },   /* 第 21 条：步进电机 1 反转 1.0 圈 */
+    { ACT_STEPPER1, -0.8f },   /* 第 21 条：步进电机 1 反转 0.8 圈 */
     { ACT_SERVO3,   55.0f },   /* 第 22 条：3 号舵机 -> 55° */
-    { ACT_STEPPER1, +1.0f },   /* 第 23 条：电机 1 回升到第 21 条下降前 */
+    { ACT_STEPPER1, +0.8f },   /* 第 23 条：电机 1 回升到第 21 条下降前 */
     { ACT_STEPPER2, +1.8f },   /* 第 24 条：电机 2 回到原来的角度 */
     { ACT_SERVO1,   68.0f },   /* 第 25 条：1 号舵机 -> 68° */
 //    { ACT_SERVO2_REL, +90.0f },/* 第 26 条：2 号舵机 +90°（跑完发 002_OK，等第 3 个目标） */
@@ -2506,9 +2664,9 @@ SeqAction_t actions[] =
     { ACT_STEPPER1, +1.0f },   /* 第 29 条：电机 1 回升（同第 7 条） */
     { ACT_SERVO1,   234.0f },  /* 第 30 条：1 号舵机 -> 234°（同第 8 条） */
     { ACT_STEPPER2, -1.2f },   /* 第 31 条：步进电机 2 反转 1.2 圈 */
-    { ACT_STEPPER1, -1.0f },   /* 第 32 条：步进电机 1 反转 1.0 圈（同第 10 条） */
+    { ACT_STEPPER1, -0.8f },   /* 第 32 条：步进电机 1 反转 0.8 圈（同第 10 条） */
     { ACT_SERVO3,   55.0f },   /* 第 33 条：3 号舵机 -> 55°（同第 11 条） */
-    { ACT_STEPPER1, +1.0f },   /* 第 34 条：电机 1 回升（同第 12 条） */
+    { ACT_STEPPER1, +0.8f },   /* 第 34 条：电机 1 回升（同第 12 条） */
     { ACT_STEPPER2, +1.2f },   /* 第 35 条：电机 2 回到原来的角度 */
     { ACT_SERVO1,   68.0f },   /* 第 36 条：1 号舵机 -> 68°（同第 14 条，最后一条） */
     { ACT_STEPPER2, -2.0f },   /* 第 37 条：步进电机 2 反转 2.0 圈（抓完收回） */

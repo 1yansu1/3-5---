@@ -817,8 +817,7 @@ void Nav_Task(void)
             if ((s_yaw_ref_ok != 0U) &&
                 (CarPID_GetState() != CARPID_RUNNING) &&
                 (s_stop_idx > 0U) &&
-                ((s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_ROUGH) ||
-                 (s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_STORE)))
+                (s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_ROUGH))
             {
                 s_yaw_ref = CarPID_GetYaw()
                           + (float)((s16)s_heading - s_start_heading);
@@ -832,6 +831,72 @@ void Nav_Task(void)
                 s_run_count = 0U;
                 s_run_idx   = 0U;
                 Nav_SetState(NAV_ST_FACE);
+            }
+            else if (((stop->action == NAV_ACT_PICK_RAW) &&
+                      (s_stop_idx > 0U) &&
+                      (s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_STORE) &&
+                      (s_cx == 7U) && (s_cy == 26U) &&
+                      (stop->cx == 23U) && (stop->cy == 6U) &&
+                      (Nav_IsRadarBlocked(24U, 24U) != 0U)))
+            {
+                /* 12 号（场地中心）有障碍时，暂存区 -> 原料区固定走：
+                   车头朝右直行 23 -> 24，再转弯向下经 15 到原料区 14。
+                   对应栅格路径：先向上 20 格，再向右 16 格。
+                   只有这条路径上的格子都没被其他障碍封住才强制使用。 */
+                u8 ti;
+                u8 path_ok = 1U;
+
+                for (ti = 6U; ti <= 26U; ti++)
+                {
+                    if (Nav_IsBlocked(7U, ti) != 0U)
+                    {
+                        path_ok = 0U;
+                        break;
+                    }
+                }
+                if (path_ok != 0U)
+                {
+                    for (ti = 7U; ti <= 23U; ti++)
+                    {
+                        if (Nav_IsBlocked(ti, 6U) != 0U)
+                        {
+                            path_ok = 0U;
+                            break;
+                        }
+                    }
+                }
+
+                if (path_ok != 0U)
+                {
+                    s_run_count = 2U;
+                    s_runs[0].dir = 3U;
+                    s_runs[0].steps = 20U;
+                    s_runs[0].ex = 7U;
+                    s_runs[0].ey = 6U;
+                    s_runs[0].adj_mm = 0;
+                    s_runs[1].dir = 0U;
+                    s_runs[1].steps = 16U;
+                    s_runs[1].ex = 23U;
+                    s_runs[1].ey = 6U;
+                    s_runs[1].adj_mm = 0;
+                    Nav_ApplyStopOffset(stop);
+                    s_run_idx = 0U;
+                    Nav_SetState(NAV_ST_TURN_RUN);
+                }
+                else if (Nav_Plan(s_cx, s_cy, stop->cx, stop->cy, (u8)(s_heading / 90U)) == 0U)
+                {
+                    Nav_SetState(NAV_ST_ERROR);
+                }
+                else if (Nav_BuildRuns() == 0U)
+                {
+                    Nav_SetState(NAV_ST_ERROR);
+                }
+                else
+                {
+                    Nav_ApplyStopOffset(stop);
+                    s_run_idx = 0U;
+                    Nav_SetState(NAV_ST_TURN_RUN);
+                }
             }
             else if (Nav_Plan(s_cx, s_cy, stop->cx, stop->cy, (u8)(s_heading / 90U)) == 0U)
             {
@@ -865,6 +930,28 @@ void Nav_Task(void)
 #else
                 target = (s16)(s_runs[s_run_idx].dir * 90U);
 
+                /* 暂存区放完物料后第一段：暂存区视觉对位可能把车头转歪，
+                   而导航 heading 还记着停靠朝向，原来会因为“角度一样”直接跳过
+                   转弯，沿歪掉的车头开出去（例如本该 23→24→15，却走 17→12→13）。
+                   这里用放料前的绝对航向基准核对一次实际 yaw，偏差明显就先把车头
+                   转回规划方向，再走第一段。 */
+                if ((s_run_idx == 0U) && (s_stop_idx > 0U) &&
+                    (s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_STORE) &&
+                    (s_yaw_ref_ok != 0U))
+                {
+                    float df = Nav_HeadingToYaw(target) - CarPID_GetYaw();
+                    while (df > 180.0f)  { df -= 360.0f; }
+                    while (df < -180.0f) { df += 360.0f; }
+                    if (((df > 15.0f) && (df < 135.0f)) ||
+                        ((df < -15.0f) && (df > -135.0f)))
+                    {
+                        s16 hcur = (s16)(target + (s16)df);
+                        while (hcur < 0)    { hcur = (s16)(hcur + 360); }
+                        while (hcur >= 360) { hcur = (s16)(hcur - 360); }
+                        s_heading = hcur;
+                    }
+                }
+
                 /* 原料区抓完后的第一次转向单独补偿；其他转弯保持默认 */
                 s_turn_extra_deg = 0.0f;
                 if ((s_run_idx == 0U) && (s_stop_idx > 0U) &&
@@ -874,6 +961,17 @@ void Nav_Task(void)
                     s_turn_speed_use = (s16)NAV_TURN_SPEED_RAW_LEAVE;
                 }
                 /* 启停区 2 的第一脚：同样是顺时针 90 度，一样的补偿 */
+                /* 原料区 -> 粗加工区绕 12 号障碍（右17格 -> 下35格 -> 左17格）：
+                   向下走完转第一脚（右 -> 下）度数偏多，单独少转一点。 */
+                else if ((s_run_idx == 1U) &&
+                         (stop->action == NAV_ACT_PLACE_ROUGH) &&
+                         (s_stop_idx > 0U) &&
+                         (s_route[s_stop_idx - 1U].action == NAV_ACT_PICK_RAW) &&
+                         (s_run_count == 3U) &&
+                         (s_runs[0].dir == 0U) && (s_runs[1].dir == 1U) && (s_runs[2].dir == 2U))
+                {
+                    s_turn_extra_deg = NAV_RAW_ROUGH_DETOUR_TURN_TRIM_DEG;
+                }
                 else if ((s_run_idx == 0U) && (s_stop_idx == 0U) &&
                          (s_start_idx == 1U))
                 {
@@ -1043,6 +1141,19 @@ void Nav_Task(void)
                         (s_runs[s_run_idx].dir == 3U))
                     {
                         dist_s += NAV_ROUGH_STORE_FIRST_EXTRA_MM;
+                    }
+
+                    /* 原料区 -> 粗加工区遇到 12 号障碍绕路时，A* 路径是
+                       「右 17 格 -> 下 35 格 -> 左 17 格」，现场看到的是
+                       「向下 -> 向左 -> 向上」，中间向左这一段略短，单独补长。 */
+                    if ((stop->action == NAV_ACT_PLACE_ROUGH) &&
+                        (s_stop_idx > 0U) &&
+                        (s_route[s_stop_idx - 1U].action == NAV_ACT_PICK_RAW) &&
+                        (s_run_count == 3U) &&
+                        (s_runs[0].dir == 0U) && (s_runs[1].dir == 1U) && (s_runs[2].dir == 2U) &&
+                        (s_run_idx == 1U))
+                    {
+                        dist_s += NAV_RAW_ROUGH_LEFT_EXTRA_MM;
                     }
 
                     if (dist_s < 1) { dist_s = 1; }

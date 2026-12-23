@@ -74,6 +74,7 @@ static float s_remain_mm       = 0.0f;      /* 还差多少 mm，>= 0 */
 
 /* 软启动：上一次控制周期实际给出去的前进速度，用来限制加速度 */
 static float s_v_ramp          = 0.0f;
+static u8    s_start_ramp      = 0U;     /* 1 = 起步加速阶段，不启用最低速度下限 */
 
 /* 横向偏移估计（mm，车往左偏为正）。由"航向误差 × 前进速度"积分出来，
    喂给航向环把车拉回直线。每次动作开始时清零，所以每一段都是
@@ -410,6 +411,7 @@ static u8 CarPID_StartCommon(u8 mode)
 
     /* 软启动和横向偏移都从这一段的起点重新算 */
     s_v_ramp      = 0.0f;
+    s_start_ramp  = 1U;
     s_cross_mm    = 0.0f;
 
     /* 有指定航向时，本段锁这个绝对角度（不是锁启动瞬间的车头） */
@@ -427,7 +429,7 @@ static u8 CarPID_StartCommon(u8 mode)
     }
 
     s_yaw_target  = s_yaw_start;
-    s_yaw_target_ramp = s_yaw_cont;
+    s_yaw_target_ramp = s_yaw_start;
     s_prev_yaw    = s_yaw_cont;
     s_start_ms    = Tick_Get();
     s_last_ctrl_ms = s_start_ms;
@@ -485,9 +487,16 @@ static void CarPID_ControlDistance(float dt)
         v_mag = s_v_ramp + CAR_PID_ACCEL_MM_S2 * dt;
     }
 
+    /* 起步阶段不要被最低速度下限一步顶上去：先让加速度斜坡从 0 慢慢加，
+       达到最低速度后结束起步阶段；之后接近终点仍用下限防止低速推不动。 */
+    if ((s_start_ramp != 0U) && (v_mag >= CAR_PID_MIN_SPEED_MM_S))
+    {
+        s_start_ramp = 0U;
+    }
+
     /* 速度太低电机推不动，会卡在离目标几毫米的地方等超时。
-       这里给一个下限，到了 STOP_MM 以内反正就刹车了，不会冲太远 */
-    if (v_mag < CAR_PID_MIN_SPEED_MM_S)
+       起步加速阶段先不用这个下限，避免第一拍从 0 直接跳到 75mm/s。 */
+    if ((s_start_ramp == 0U) && (v_mag < CAR_PID_MIN_SPEED_MM_S))
     {
         v_mag = CAR_PID_MIN_SPEED_MM_S;
         if (v_mag > s_cruise)
@@ -1063,7 +1072,8 @@ void CarPID_Init(void)
     s_dir          = 1;
     s_diag_side    = 0;
     s_strafe_side  = 0;
-    s_v_ramp       = 0.0f;
+    s_v_ramp       = 0.0f;
+    s_start_ramp   = 0U;
     s_cross_mm     = 0.0f;
     s_start_ms     = Tick_Get();
     s_last_ctrl_ms = s_start_ms;

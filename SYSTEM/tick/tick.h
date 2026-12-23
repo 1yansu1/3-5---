@@ -72,6 +72,10 @@ u32  Tick_Get(void);
    内部用无符号相减，s_tick_ms 绕回（49.7 天）的那一瞬间也是对的 */
 u32  Tick_Elapsed(u32 start);
 
+/* 1ms 中断钩子：给舵机缓动这类需要严格 1ms 节拍的地方用。传 0 取消 */
+typedef void (*Tick1msHook_t)(void);
+void Tick_Set1msHook(Tick1msHook_t fn);
+
 /* 中断入口：给 stm32f4xx_it.c 的 TIM7_IRQHandler 转发用，别自己调 */
 void Tick_IRQHandler(void);
 

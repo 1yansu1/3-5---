@@ -234,7 +234,7 @@ int main(void)
     last_ui = Tick_Get();
 
     /* 二维码模块还没装：先用固定的任务码，真扫到码后会被覆盖 */
-    QR_ParseGroups("321+123+312+213");
+    QR_ParseGroups("321+123+456+213");
 
     while (1)
     {

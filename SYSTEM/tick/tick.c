@@ -17,6 +17,7 @@
    不存在"读到一半被中断改掉"的问题，所以不需要 volatile 去防编译器优化。
    加 volatile 反而会让 Tick_Get() 每次都真去读内存，白白变慢。 */
 static u32 s_tick_ms = 0U;
+static void (*s_1ms_hook)(void) = 0;
 
 //1ms 心跳初始化：配 TIM7 + 开更新中断 + 使能 NVIC
 //上电调一次就够，重复调也只是把计数从头开始
@@ -64,6 +65,11 @@ u32 Tick_Elapsed(u32 start)
 	return (u32)(Tick_Get() - start);
 }
 
+void Tick_Set1msHook(Tick1msHook_t fn)
+{
+	s_1ms_hook = fn;
+}
+
 //TIM7 更新中断（由 stm32f4xx_it.c 的 TIM7_IRQHandler 转发进来）
 /* 中断里只干一件事：加一。
    这里不调用 TIM_GetITStatus()，直接读 SR 寄存器——那个函数层层判断
@@ -74,5 +80,9 @@ void Tick_IRQHandler(void)
 	{
 		TIM7->SR = (u16)~TIM_SR_UIF;    //写 0 清标志（rc_w0 位）
 		s_tick_ms++;
+		if (s_1ms_hook != 0)
+		{
+			s_1ms_hook();
+		}
 	}
 }
