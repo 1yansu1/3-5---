@@ -403,33 +403,33 @@ static void Nav_ApplyStopOffset(const NavStop_t *stop)
         s_off_y_mm = ty;
     }
 
-    /* 暂存区 -> 原料区，如果 23 号有障碍，A* 的路径是「上 3 格 -> 右 -> 上」。
-       车在暂存区实际位置已经因为停靠点偏移比格子中心靠上，不需要再走那 3 格；
-       把第一段竖直距离改成 0，并把这 3 格距离补到最后一段竖直段上，
-       保证最终停靠点不变，也不会先往前多走 150mm 再右转。 */
-    if ((stop->action == NAV_ACT_PICK_RAW) &&
-        (s_stop_idx > 0U) &&
+    /* 暂存区放完物料离开时（去原料区 / 回启停区都算）：如果因为附近有障碍，
+       A* 给出「短距离朝上 -> 水平 -> 竖直」的绕路，例如 23 号障碍时
+       「上 3 格 -> 右 -> 上」、19/21 号障碍时「上 2 格 -> 右 -> 下」。
+       车在暂存区车头本来就朝上（270°），先走这几格就是放完料先往前窜一小段。
+       这里直接把第一段短朝上丢掉，让它原地直接转弯；少掉的那段竖直距离
+       补到最后一段竖直段上（同为朝上就加长，朝下就缩短），保证最终停靠点不变。 */
+    if ((s_stop_idx > 0U) &&
         (s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_STORE) &&
+        ((stop->action == NAV_ACT_PICK_RAW) || (stop->action == NAV_ACT_HOME)) &&
         (s_run_count == 3U) &&
-        (s_runs[0].dir == 3U) && (s_runs[1].dir == 0U) && (s_runs[2].dir == 3U))
+        (s_runs[0].dir == 3U) &&
+        ((s_runs[1].dir == 0U) || (s_runs[1].dir == 2U)) &&
+        ((s_runs[2].dir != 3U) || (s_runs[0].steps < s_runs[2].steps)))
     {
         s32 skip_mm = (s32)s_runs[0].steps * (s32)NAV_CELL_MM;
-        s_runs[0].adj_mm = (s16)((s32)s_runs[0].adj_mm - skip_mm);
-        s_runs[2].adj_mm = (s16)((s32)s_runs[2].adj_mm + skip_mm);
-    }
 
-    /* 启停区2 第二轮暂存区 -> 回启停区2：绕开障碍物时 A* 可能给出
-       「上 2 格 -> 右 -> 下」路径，车在暂存区已经因为停靠点偏移靠上，
-       不需要先向前走那一小段。把第一段朝上距离消掉，并从最后一段朝下距离里扣掉，
-       保证最终停靠位置不变。 */
-    if ((s_start_idx == 1U) &&
-        (stop->action == NAV_ACT_HOME) &&
-        (s_run_count == 3U) &&
-        (s_runs[0].dir == 3U) && (s_runs[1].dir == 0U) && (s_runs[2].dir == 1U))
-    {
-        s32 skip_mm = (s32)s_runs[0].steps * (s32)NAV_CELL_MM;
-        s_runs[0].adj_mm = (s16)((s32)s_runs[0].adj_mm - skip_mm);
-        s_runs[2].adj_mm = (s16)((s32)s_runs[2].adj_mm - skip_mm);
+        s_runs[0] = s_runs[1];
+        s_runs[1] = s_runs[2];
+        if (s_runs[1].dir == 3U)
+        {
+            s_runs[1].adj_mm = (s16)((s32)s_runs[1].adj_mm + skip_mm);
+        }
+        else if (s_runs[1].dir == 1U)
+        {
+            s_runs[1].adj_mm = (s16)((s32)s_runs[1].adj_mm - skip_mm);
+        }
+        s_run_count = 2U;
     }
 }
 
@@ -440,6 +440,17 @@ static void Nav_ApplyStopOffset(const NavStop_t *stop)
 static float Nav_HeadingToYaw(s16 heading)
 {
     return s_yaw_ref - (float)((s16)heading - s_start_heading);
+}
+
+/* 对外给视觉对位用：把场地朝向换算成 IMU 的绝对 yaw。
+   还没记到绝对基准时退回当前车头角度。 */
+float Nav_FieldYaw(s16 heading)
+{
+    if (s_yaw_ref_ok == 0U)
+    {
+        return CarPID_GetYaw();
+    }
+    return Nav_HeadingToYaw(heading);
 }
 
 /* 绝对航向有无数个等价角（+360 还是同一个方向）。

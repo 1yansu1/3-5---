@@ -451,6 +451,7 @@ static void CarPID_ControlDistance(float dt)
     float v_path;
     float vx;
     float vy;
+    u8    equal_phase;
 
     remain = s_target_abs_mm - s_traveled_mm;
     if (remain < 0.0f)
@@ -458,6 +459,13 @@ static void CarPID_ControlDistance(float dt)
         remain = 0.0f;
     }
     s_remain_mm = remain;
+
+    /* 长直行（直行目标距离 > 阈值）：前段照常陀螺仪航向修正，
+       走过 CAR_PID_EQUAL_AFTER_MM 之后进入后段，四轮给相同速度、
+       不再做航向差速和横向纠偏。 */
+    equal_phase = (((s_strafe_side == 0) && (s_diag_side == 0) &&
+                    (s_target_abs_mm > (float)CAR_PID_LONG_STRAIGHT_MM) &&
+                    (s_traveled_mm >= (float)CAR_PID_EQUAL_AFTER_MM)) ? 1U : 0U);
 
     /* 到了（或者因为惯性冲过头了）就刹车 */
     if (remain <= CAR_PID_STOP_MM)
@@ -507,7 +515,7 @@ static void CarPID_ControlDistance(float dt)
 
     /* 大航向误差（被撞、车轮打滑）：先减速、清积分，稳住方向再恢复速度。
        不这么做的话，高速下航向环满输出来回抢，看起来就是车在剧烈抖动 */
-    if (s_yaw_ok != 0U)
+    if ((s_yaw_ok != 0U) && (equal_phase == 0U))
     {
         float yaw_err;
         float yaw_abs;
@@ -614,6 +622,13 @@ static void CarPID_ControlDistance(float dt)
        直行时 s_diag_side = 0，只有 vx；
        横移时 vx = 0，只有 vy；
        vy 的方向由 CAR_PID_DIAG_VY_SIGN 决定（实车验证取 +1 才是右前方）。 */
+    if (equal_phase != 0U)
+    {
+        PID_Reset(&s_yaw_pid);
+        w_ccw = 0.0f;
+        s_yaw_cmd = 0.0f;
+    }
+
     /* 航向差速加斜坡：IMU 小抖动不会让车瞬间抽一下 */
     if (CAR_PID_YAW_ACCEL_MM_S2 > 0.0f)
     {

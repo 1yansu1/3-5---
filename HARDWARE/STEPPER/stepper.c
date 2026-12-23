@@ -13,6 +13,7 @@
 #include "stepper.h"
 #include "stepper_encoder.h"
 #include "delay.h"      /* 闭环等待要用 delay_ms */
+#include "tick.h"       /* 异步步进斜坡超时计时 */
 
 /* 数组一律按最大轴数开，实际启用几个看 STEPPER_AXIS_COUNT */
 #define STEPPER_AXIS_MAX            2U
@@ -43,6 +44,20 @@ typedef struct
 } StepperState_t;
 
 static StepperState_t s_axis[STEPPER_AXIS_MAX];
+
+/* 异步运动（同时跑两轴）的梯形斜坡状态，每个轴一份 */
+typedef struct
+{
+    u8  active;         /* 1 = 正在按斜坡更新这个轴 */
+    u32 steps;          /* 总脉冲数 */
+    u32 start_freq;     /* 起步频率 */
+    u32 target_freq;    /* 匀速频率 */
+    u32 accel_pulses;   /* 加/减速段脉冲数 */
+    u32 last_freq;      /* 上一次写进定时器的频率 */
+    u32 start_tick;     /* 开始时刻 */
+    u32 timeout_ms;     /* 超时保护 */
+} StepperAsync_t;
+static StepperAsync_t s_async[STEPPER_AXIS_MAX];
 
 /* 引脚表：全部来自 stepper_config.h */
 static GPIO_TypeDef *const s_step_port[STEPPER_AXIS_MAX] = STEPPER_STEP_PORT_LIST;
@@ -136,6 +151,7 @@ static void Stepper_StopUnsafe(StepperAxis_t axis)
     s_axis[axis].busy = 0U;
     s_axis[axis].continuous = 0U;
     s_axis[axis].run_freq_hz = 0U;
+    s_async[axis].active = 0U;
 
     /* 用到的轴都停了才关定时器，省电而且计数器不再空转 */
     if ((s_axis[STEPPER_AXIS_1].busy == 0U) &&
@@ -968,6 +984,158 @@ u8 Stepper_TurnAngle(StepperAxis_t axis, float deg, u32 freq_hz, float *lost_deg
 u8 Stepper_TurnRevs(StepperAxis_t axis, float revs, u32 freq_hz, float *lost_deg)
 {
     return Stepper_TurnAngle(axis, revs * 360.0f, freq_hz, lost_deg);
+}
+
+/* 启动一次带梯形加减速的非阻塞运动：立即返回，脉冲在中断里发；
+   频率曲线由 Stepper_AsyncTask() 在主循环里按已走脉冲数更新。
+   两轴可以各自调用一次，同时运动。 */
+u8 Stepper_TurnRevsAsync(StepperAxis_t axis, float revs, u32 freq_hz)
+{
+    float abs_revs;
+    u32   steps;
+    u32   start_freq;
+    u32   target_freq;
+    u32   accel_pulses;
+    u8    positive;
+    u8    ret;
+
+    if (Stepper_IsValidAxis(axis) == 0U)
+    {
+        return STEPPER_ERROR;
+    }
+    if (revs == 0.0f)
+    {
+        return STEPPER_OK;
+    }
+
+    abs_revs = (revs > 0.0f) ? revs : -revs;
+    steps = (u32)(abs_revs * (float)STEP_PULSES_PER_REV + 0.5f);
+    if (steps == 0U)
+    {
+        steps = 1U;
+    }
+    positive = (revs > 0.0f) ? STEPPER_DIR_POS : STEPPER_DIR_NEG;
+
+    target_freq = freq_hz;
+    if (target_freq > STEPPER_MAX_FREQ_HZ)
+    {
+        target_freq = STEPPER_MAX_FREQ_HZ;
+    }
+    start_freq = STEPPER_START_FREQ_HZ;
+    if (axis == STEPPER_AXIS_1)
+    {
+        if (start_freq > STEPPER_START_FREQ_AXIS1_HZ)
+        {
+            start_freq = STEPPER_START_FREQ_AXIS1_HZ;
+        }
+    }
+    if (start_freq > target_freq)
+    {
+        start_freq = target_freq;
+    }
+    if (start_freq < STEPPER_MIN_FREQ_HZ)
+    {
+        start_freq = STEPPER_MIN_FREQ_HZ;
+    }
+
+    accel_pulses = steps / 3U;
+    if (axis == STEPPER_AXIS_1)
+    {
+        u32 ramp_max = STEP_PULSES_PER_REV * STEPPER_AXIS1_RAMP_MAX_REVS;
+        if (accel_pulses > ramp_max)
+        {
+            accel_pulses = ramp_max;
+        }
+    }
+    else if (accel_pulses > STEP_PULSES_PER_REV)
+    {
+        accel_pulses = STEP_PULSES_PER_REV;
+    }
+    if (accel_pulses < STEPPER_RAMP_MIN_PULSES)
+    {
+        start_freq = target_freq;
+        accel_pulses = 0U;
+    }
+
+    ret = Stepper_MoveDir(axis, positive, steps, start_freq);
+    if (ret != STEPPER_OK)
+    {
+        return STEPPER_ERROR;
+    }
+
+    s_async[axis].steps        = steps;
+    s_async[axis].start_freq   = start_freq;
+    s_async[axis].target_freq  = target_freq;
+    s_async[axis].accel_pulses = accel_pulses;
+    s_async[axis].last_freq    = start_freq;
+    s_async[axis].start_tick   = Tick_Get();
+    s_async[axis].timeout_ms   = Stepper_TimeoutOf(steps, (start_freq + target_freq) / 2U);
+    s_async[axis].active       = 1U;
+    return STEPPER_OK;
+}
+
+/* 主循环调用：更新异步运动的加减速频率，处理超时。 */
+void Stepper_AsyncTask(void)
+{
+    u32 i;
+    u32 left;
+    u32 done;
+    u32 freq;
+
+    for (i = 0U; i < (u32)STEPPER_AXIS_COUNT; i++)
+    {
+        if (s_async[i].active == 0U)
+        {
+            continue;
+        }
+        if (Stepper_IsBusy((StepperAxis_t)i) == 0U)
+        {
+            s_async[i].active = 0U;
+            continue;
+        }
+        if (Tick_Elapsed(s_async[i].start_tick) >= s_async[i].timeout_ms)
+        {
+            Stepper_Stop((StepperAxis_t)i);
+            s_async[i].active = 0U;
+            continue;
+        }
+
+        left = Stepper_GetRemaining((StepperAxis_t)i);
+        if (left > s_async[i].steps)
+        {
+            left = s_async[i].steps;
+        }
+        done = s_async[i].steps - left;
+
+        if ((s_async[i].accel_pulses != 0U) && (done < s_async[i].accel_pulses))
+        {
+            freq = s_async[i].start_freq +
+                   (u32)(((float)(s_async[i].target_freq - s_async[i].start_freq) * (float)done) /
+                         (float)s_async[i].accel_pulses);
+        }
+        else if ((s_async[i].accel_pulses != 0U) && (left < s_async[i].accel_pulses))
+        {
+            freq = s_async[i].start_freq +
+                   (u32)(((float)(s_async[i].target_freq - s_async[i].start_freq) * (float)left) /
+                         (float)s_async[i].accel_pulses);
+        }
+        else
+        {
+            freq = s_async[i].target_freq;
+        }
+
+        if (freq != s_async[i].last_freq)
+        {
+            if (Stepper_ChangeFreq((StepperAxis_t)i, freq) == STEPPER_OK)
+            {
+                s_async[i].last_freq = freq;
+            }
+            else if (Stepper_IsBusy((StepperAxis_t)i) == 0U)
+            {
+                s_async[i].active = 0U;
+            }
+        }
+    }
 }
 
 /**

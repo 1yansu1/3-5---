@@ -1278,6 +1278,9 @@ static u8  s_place_phase;      /* 0 = 三圆对位，1 = 执行放置动作 */
 static u8  s_place_act_idx;    /* 放置动作表当前下标 */
 static u8  s_place_act_busy;   /* 1 = 上一条放置动作还没完成 */
 static u8  s_place_act_axis;   /* 1/2 = 步进轴，0 = 舵机 */
+static u8  s_place_step_mask;  /* 放置中正在动的步进轴位图：bit0=轴1 bit1=轴2 */
+static u8  s_place_step_was_busy; /* 1 = 本轮步进已经检测到在动 */
+static u32 s_place_step_stop_tick; /* 两轴都停下的时刻（停稳等待用） */
 static u8  s_place_seq_idx;    /* 0..2 = 放置，3..5 = 回收 */
 u8  s_place_round;      /* 0 = 第一轮放置，1 = 第二轮放置 */
 u8  s_place_skip_recover; /* 1 = 只放不收（暂存区） */
@@ -2179,7 +2182,7 @@ u8 Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count)
                 s_align_started   = 1U;
                 s_align_gain      = 100U;
                 s_align_have_last = 0U;
-                s_align_yaw       = CarPID_GetYaw();   /* 锁住车头方向，对位只平移不原地转 */
+                s_align_yaw       = CarPID_GetYaw();   /* 锁住当前车头方向，对位只平移不原地转 */
                 s_align_yaw_fixes = 0U;
                 s_grab_align_fwd_mm = 0;
                 s_align_last_tick = Tick_Get();
@@ -2554,6 +2557,9 @@ void Place_Reset(void)
     s_place_act_busy   = 0U;
     s_place_seq_idx = 0U;
     s_place_act_axis   = 0U;
+    s_place_step_mask  = 0U;
+    s_place_step_was_busy = 0U;
+    s_place_step_stop_tick = 0U;
     s_place_act_tick   = 0U;
     s_place_tb_started   = 0U;
     s_place_turning_back = 0U;
@@ -2863,7 +2869,7 @@ static const SeqAction_t s_place_put3_actions[] =
 
 
 /* 执行一条放置动作：步进等转完，舵机等 PLACE_SERVO_GAP_MS */
-static void Place_DoAction(const SeqParams_t *p, const SeqAction_t *a)
+static void Place_DoAction(const SeqParams_t *p, const SeqAction_t *a, u8 blocking)
 {
     u8 kind;
     SeqAction_t act;
@@ -2894,22 +2900,64 @@ static void Place_DoAction(const SeqParams_t *p, const SeqAction_t *a)
         }
     }
 
+    if ((kind == ACT_STEPPER1) || (kind == ACT_STEPPER2))
+    {
+        /* 圆环3 放置/回收用和原料区一样的阻塞串行版本：调用就等它转完，
+           不和另一轴重叠。其他圆环仍走非阻塞异步，相邻两轴可同时动。 */
+        StepperAxis_t axis;
+        uint8_t mask;
+        u32 freq;
+
+        if (blocking != 0U)
+        {
+            KeySeq_DoAction(p, &act);
+            s_place_step_mask = 0U;
+            s_place_act_tick  = Tick_Get();
+            s_place_act_busy  = 1U;
+            s_place_act_axis  = (kind == ACT_STEPPER1) ? 1U : 2U;
+            return;
+        }
+
+        if (kind == ACT_STEPPER1)
+        {
+            axis = STEPPER_AXIS_1;
+            mask = 0x01U;
+            freq = GRAB_STEP1_FREQ_HZ;
+            if (act.value > 0.0f)
+            {
+                freq = GRAB_STEP1_FREQ_UP_HZ;
+            }
+            else if (act.value <= -GRAB_STEP1_LONG_REVS)
+            {
+                freq = GRAB_STEP1_FREQ_LONG_HZ;
+            }
+        }
+        else
+        {
+            axis = STEPPER_AXIS_2;
+            mask = 0x02U;
+            freq = p->step_freq_hz;
+        }
+
+        if (s_place_step_mask == 0U)
+        {
+            s_place_step_was_busy  = 0U;
+            s_place_step_stop_tick = Tick_Get();
+        }
+        (void)Stepper_TurnRevsAsync(axis, act.value, freq);
+        s_place_step_mask |= mask;
+        s_place_act_tick  = Tick_Get();
+        s_place_act_busy  = 1U;
+        s_place_act_axis  = (u8)((axis == STEPPER_AXIS_1) ? 1U : 2U);
+        return;
+    }
+
     KeySeq_DoAction(p, &act);
 
     s_place_act_tick = Tick_Get();
     s_place_act_busy = 1U;
-
-    if (kind == ACT_STEPPER1)
+    s_place_act_axis = 0U;      /* 舵机：按转角等它停稳，再执行下一个电机 */
     {
-        s_place_act_axis = 1U;
-    }
-    else if (kind == ACT_STEPPER2)
-    {
-        s_place_act_axis = 2U;
-    }
-    else
-    {
-        s_place_act_axis = 0U;      /* 舵机：按转角等它停稳，再执行下一个电机 */
         delta = target_ang - prev_ang;
         if (delta < 0.0f) { delta = -delta; }
         if (kind == ACT_SERVO3)
@@ -2930,24 +2978,65 @@ static void Place_DoAction(const SeqParams_t *p, const SeqAction_t *a)
 /* 上一条放置动作是否还在进行 */
 static u8 Place_WaitBusy(void)
 {
-    if (s_place_act_axis == 1U)
+    u8 busy = 0U;
+
+    (void)s_place_act_axis;
+    Stepper_AsyncTask();            /* 更新正在跑的步进加减速 */
+
+    if (s_place_step_mask != 0U)
     {
-        if (Stepper_IsBusy(STEPPER_AXIS_1) != 0U)
+        if (((s_place_step_mask & 0x01U) != 0U) &&
+            (Stepper_IsBusy(STEPPER_AXIS_1) != 0U))
+        {
+            busy = 1U;
+        }
+        if (((s_place_step_mask & 0x02U) != 0U) &&
+            (Stepper_IsBusy(STEPPER_AXIS_2) != 0U))
+        {
+            busy = 1U;
+        }
+
+        if (busy != 0U)
+        {
+            s_place_step_was_busy = 1U;
+            return 1U;
+        }
+
+        /* 两轴都彻底停下了，才开始算停稳等待，再允许下一条动作 */
+        if (s_place_step_was_busy != 0U)
+        {
+            s_place_step_was_busy  = 0U;
+            s_place_step_stop_tick = Tick_Get();
+        }
+        if (Tick_Elapsed(s_place_step_stop_tick) < PLACE_STEPPER_SETTLE_MS)
         {
             return 1U;
         }
-        return (Tick_Elapsed(s_place_act_tick) < PLACE_STEPPER_SETTLE_MS) ? 1U : 0U;
+
+        s_place_step_mask = 0U;
+        s_place_act_axis  = 0U;
+        return 0U;
     }
-    if (s_place_act_axis == 2U)
+
+    if (s_place_act_axis != 0U)
     {
-        if (Stepper_IsBusy(STEPPER_AXIS_2) != 0U)
-        {
-            return 1U;
-        }
+        /* 阻塞串行步进（圆环3）：转完后再等 PLACE_STEPPER_SETTLE_MS */
         return (Tick_Elapsed(s_place_act_tick) < PLACE_STEPPER_SETTLE_MS) ? 1U : 0U;
     }
 
     return (Tick_Elapsed(s_place_act_tick) < s_place_servo_gap_ms) ? 1U : 0U;
+}
+
+/* 圆环3 相关的放置/回收动作表（松料后步进1先抬、步进2晚一点再转，防卡） */
+static u8 Place_IsRing3Table(const SeqAction_t *acts)
+{
+    if ((acts == s_place_ring3_actions) ||
+        (acts == s_place_store2_ring3_actions) ||
+        (acts == s_place_recover_ring3_actions))
+    {
+        return 1U;
+    }
+    return 0U;
 }
 
 /* 测试模式：不跑三圆对位，直接按给定动作表执行 */
@@ -2959,9 +3048,28 @@ static u8 Place_RunActions(const SeqAction_t *acts, u8 count, const SeqParams_t 
     {
         if (Place_WaitBusy() != 0U)
         {
+            /* 当前还在动的是步进，且下一个动作正好是另一个轴的步进：
+               不等它停，立刻把另一轴也启动，让 1 号/2 号同时动。
+               圆环3 放置/回收（含第二轮暂存区）不重叠，等上一条完全停稳
+               再执行下一条，避免卡步进。 */
+            if ((Place_IsRing3Table(acts) == 0U) &&
+                (s_place_step_mask != 0U) && (s_place_act_idx < count) &&
+                ((acts[s_place_act_idx].kind == ACT_STEPPER1) ||
+                 (acts[s_place_act_idx].kind == ACT_STEPPER2)))
+            {
+                u8 next_mask = (acts[s_place_act_idx].kind == ACT_STEPPER1)
+                             ? 0x01U : 0x02U;
+                if ((s_place_step_mask & next_mask) == 0U)
+                {
+                    Place_DoAction(p, &acts[s_place_act_idx],
+                                   Place_IsRing3Table(acts));
+                    s_place_act_idx++;
+                }
+            }
             return 0U;
         }
-        s_place_act_busy = 0U;
+        s_place_act_busy  = 0U;
+        s_place_step_mask = 0U;
     }
 
     if (s_place_act_idx >= count)
@@ -2969,7 +3077,7 @@ static u8 Place_RunActions(const SeqAction_t *acts, u8 count, const SeqParams_t 
         return 1U;
     }
 
-    Place_DoAction(p, &acts[s_place_act_idx]);
+    Place_DoAction(p, &acts[s_place_act_idx], Place_IsRing3Table(acts));
     s_place_act_idx++;
     return 0U;
 }

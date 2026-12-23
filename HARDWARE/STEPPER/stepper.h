@@ -222,6 +222,11 @@ u8 Stepper_TurnAngle(StepperAxis_t axis, float deg, u32 freq_hz, float *lost_deg
   *     Stepper_TurnRevs(STEPPER_AXIS_1, -0.5f,  2000U, 0);      // 反转半圈，不核对
   */
 u8 Stepper_TurnRevs(StepperAxis_t axis, float revs, u32 freq_hz, float *lost_deg);
+/* 非阻塞版：启动后立即返回，加减速在主循环 Stepper_AsyncTask() 里更新，
+   两轴可同时各调一次并行运动（放置动作使用）。 */
+u8 Stepper_TurnRevsAsync(StepperAxis_t axis, float revs, u32 freq_hz);
+void Stepper_AsyncTask(void);
+
 
 /**
   * 开环走一段，再用编码器核对真实转过的角度（阻塞），用来查丢步。

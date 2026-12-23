@@ -55,10 +55,10 @@
 #define SEQ_LOOP_START          4U      /* 0-based：第 5 下开始循环 */
 
 /*============================ 4. 搬运物料 - 步进电机速度/行程 ============================*/
-#define GRAB_STEP_FREQ_HZ       12000U   /* 2号步进/通用脉冲频率Hz */
-#define GRAB_STEP1_FREQ_HZ       10000U  /* 1号步进短行程速度 */
-#define GRAB_STEP1_FREQ_UP_HZ    11000U  /* 1号步进上升速度（比短行程下降快一点） */
-#define GRAB_STEP1_FREQ_LONG_HZ  7000U   /* 1号步进大行程降速后的速度，震就再降到 6000/5000 */
+#define GRAB_STEP_FREQ_HZ       15000U   /* 2号步进/通用脉冲频率Hz */
+#define GRAB_STEP1_FREQ_HZ       11000U  /* 1号步进短行程速度 */
+#define GRAB_STEP1_FREQ_UP_HZ    15000U  /* 1号步进上升速度（比短行程下降快一点） */
+#define GRAB_STEP1_FREQ_LONG_HZ  7200U   /* 1号步进大行程降速后的速度，震就再降到 6000/5000 */
 #define GRAB_STEP1_LONG_REVS     2.0f    /* 行程 >= 这么多圈就按慢速走 */
 #define GRAB_STEPPER_SETTLE_MS  150U   /* 抓取步进动作停稳等待ms */
 #define PLACE_STEPPER_SETTLE_MS 200U   /* 放置步进动作停稳等待ms */
@@ -150,13 +150,15 @@
 #define CAR_PID_DT_MAX           0.05f    /* dt 上限：刷屏等阻塞后的补偿，防止微分爆炸 */
 #define CAR_PID_TIMEOUT_MS       20000U   /* 定距超时 */
 #define CAR_PID_TURN_TIMEOUT_MS  15000U   /* 定角超时 */
-#define CAR_PID_SPEED_MAX        900.0f   /* speed 参数上限；直行 800、转弯 500，纠偏留余量 */
+#define CAR_PID_SPEED_MAX        900.0f   /* speed 参数上限；直行 900、转弯 600，纠偏留余量 */
 #define CAR_PID_MIN_SPEED_MM_S   75.0f    /* 距离外环的最低前进速度，太低会推不动；75 收尾更快 */
 #define CAR_PID_STRAFE_GAIN      1.43f   /* 横移速度标定系数 */
 #define CAR_PID_ACCEL_MM_S2      2600.0f   /* 起步加速度上限mm/s^2 */
 #define CAR_PID_CROSS_KP         0.03f    /* 车道纠偏增益，原 0.06 偏大，长直线会左右摆 */
 #define CAR_PID_CROSS_MAX_DEG    4.0f     /* 纠偏最大转角，原 8 度太猛 */
 #define CAR_PID_STOP_MM          5.0f     /* 离目标还剩这么多 mm 就刹车收工 */
+#define CAR_PID_LONG_STRAIGHT_MM 1000.0f  /* 直行目标距离超过它算长直行：前段陀螺仪修正，后段四轮同速 */
+#define CAR_PID_EQUAL_AFTER_MM   500.0f   /* 长直行先修正这么多 mm，之后四轮给相同速度目标（不再航向差速） */
 #define CAR_PID_SLOW_ZONE_MM     120.0f   /* 离目标这么近时 main.c 就别刷屏了 */
 #define CAR_PID_DIST_KP          1.50f   /* 距离环比例系数 */
 #define CAR_PID_DIST_KI          0.50f   /* 距离环积分系数 */
@@ -263,15 +265,15 @@
 #define NAV_RADAR_GRID_CLEAR_MM    100   /* 雷达障碍格外扩安全余量mm */
 
 /*============================ 15. 导航 - 速度 / 距离 / 横移 / 倒车 ============================*/
-#define NAV_LINE_SPEED          800     /* 直行速度 mm/s（原 550→700→800，四轮闭环步进可以跑快） */
-#define NAV_TURN_SPEED          500   /* 普通导航原地转弯速度mm/s */
-#define NAV_TURN_SPEED_RAW_LEAVE 400   /* 原料区抓完第一脚转弯速度mm/s */
+#define NAV_LINE_SPEED          900     /* 直行速度 mm/s（550→700→800→900） */
+#define NAV_TURN_SPEED          600   /* 普通导航原地转弯速度mm/s */
+#define NAV_TURN_SPEED_RAW_LEAVE 500   /* 原料区抓完第一脚转弯速度mm/s */
 #define NAV_STRAFE_SPEED        500   /* 横移速度 mm/s */
 #define NAV_BACK_SPEED          500   /* 倒车速度 mm/s */
 #define NAV_STRAFE_GAIN_PCT     100   /* 横移距离额外比例，100 = 不再额外缩放 */
 #define NAV_STRAFE_SIGN         (-1)   /* 横移方向：+1/-1，实测取-1 */
 #define NAV_USE_STRAFE          0   /* 1=用横移/倒车代替90度转弯 */
-#define NAV_STRAIGHT_USE_ABS    0   /* 1=直行用开机绝对航向修正 */
+#define NAV_STRAIGHT_USE_ABS    0   /* 1=直行用开机绝对航向修正；0=只保持每段起步时的车头 */
 #define NAV_DIST_GAIN_PCT       100   /* 2026-12-14 整体距离再放长，95 -> 100（栅格名义距离） */
 #define NAV_DIR_GAIN_PCT_R      100   /* 图右方向直行距离增益% */
 #define NAV_DIR_GAIN_PCT_D      100   /* 图下方向直行距离增益% */
