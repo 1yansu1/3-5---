@@ -36,7 +36,9 @@ u8   Nav_ActionIsQr(void);
 u8   Nav_ActionIsRaw(void);   /* 1 = 当前在原料区等待抓取 */    /* 1 = 当前在等二维码扫描，不启动抓取 */
 u8   Nav_ActionIsStore(void); /* 1 = 当前是暂存区放置（只放不收） */
 void Nav_SetHeading(s16 heading); /* 外部动作改变车头后同步 Nav 的 heading */
-float Nav_FieldYaw(s16 heading); /* 场地朝向 -> 当前 IMU 绝对 yaw（视觉对位锁定用） */
+float Nav_FieldYaw(s16 heading);
+u8   Nav_IsPastQr(void);
+u8   Nav_RadarScanActive(void); /* 1 = 正在雷达扫描流程（舵机2在70°/收回过程中，不要强制回270） */ /* 1 = 已经过二维码区（之后串口屏保持显示任务码） */ /* 场地朝向 -> 当前 IMU 绝对 yaw（视觉对位锁定用） */
 void Nav_ActionDone(void);  /* 抓取完成，通知导航继续走 */
 void Nav_QrReady(void);     /* 已收到二维码：二维码位立刻放行 */
 

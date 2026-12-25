@@ -52,6 +52,7 @@ void Demo_Blink(u8 times);
 void Oled_Show(u8 force);
 void QR_ParseGroups(const char *line);
 void QR_OledShow(const char *line);
+void QR_TaskCodeShow(void);   /* 串口屏优先显示当前任务码（二维码区/扫码后锁定） */
 void QR_Task(void);
 void Grab_Reset(void);
 u8   Grab_Task(const SeqParams_t *p, const SeqAction_t *a, u8 count);

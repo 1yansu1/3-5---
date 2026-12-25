@@ -640,6 +640,16 @@ void Nav_Stop(void)
     Nav_SetState(NAV_ST_IDLE);
 }
 
+u8 Nav_IsPastQr(void)
+{
+    return (s_stop_idx > 0U) ? 1U : 0U;
+}
+
+u8 Nav_RadarScanActive(void)
+{
+    return (s_state == NAV_ST_RADAR_SCAN) ? 1U : 0U;
+}
+
 u8 Nav_IsRunning(void)
 {
     if ((s_state == NAV_ST_IDLE) ||
@@ -828,7 +838,8 @@ void Nav_Task(void)
             if ((s_yaw_ref_ok != 0U) &&
                 (CarPID_GetState() != CARPID_RUNNING) &&
                 (s_stop_idx > 0U) &&
-                (s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_ROUGH))
+                ((s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_ROUGH) ||
+                 (s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_STORE)))
             {
                 s_yaw_ref = CarPID_GetYaw()
                           + (float)((s16)s_heading - s_start_heading);
@@ -940,28 +951,6 @@ void Nav_Task(void)
                 Nav_SetState(NAV_ST_DRIVE);
 #else
                 target = (s16)(s_runs[s_run_idx].dir * 90U);
-
-                /* 暂存区放完物料后第一段：暂存区视觉对位可能把车头转歪，
-                   而导航 heading 还记着停靠朝向，原来会因为“角度一样”直接跳过
-                   转弯，沿歪掉的车头开出去（例如本该 23→24→15，却走 17→12→13）。
-                   这里用放料前的绝对航向基准核对一次实际 yaw，偏差明显就先把车头
-                   转回规划方向，再走第一段。 */
-                if ((s_run_idx == 0U) && (s_stop_idx > 0U) &&
-                    (s_route[s_stop_idx - 1U].action == NAV_ACT_PLACE_STORE) &&
-                    (s_yaw_ref_ok != 0U))
-                {
-                    float df = Nav_HeadingToYaw(target) - CarPID_GetYaw();
-                    while (df > 180.0f)  { df -= 360.0f; }
-                    while (df < -180.0f) { df += 360.0f; }
-                    if (((df > 15.0f) && (df < 135.0f)) ||
-                        ((df < -15.0f) && (df > -135.0f)))
-                    {
-                        s16 hcur = (s16)(target + (s16)df);
-                        while (hcur < 0)    { hcur = (s16)(hcur + 360); }
-                        while (hcur >= 360) { hcur = (s16)(hcur - 360); }
-                        s_heading = hcur;
-                    }
-                }
 
                 /* 原料区抓完后的第一次转向单独补偿；其他转弯保持默认 */
                 s_turn_extra_deg = 0.0f;
@@ -1152,6 +1141,12 @@ void Nav_Task(void)
                         (s_runs[s_run_idx].dir == 3U))
                     {
                         dist_s += NAV_ROUGH_STORE_FIRST_EXTRA_MM;
+                        /* 第二轮（路线第 8 站暂存区）实测同样这一段还偏短，再额外补一点 */
+                        if ((s_stop_idx == 8U) &&
+                            (s_route[s_stop_idx].action == NAV_ACT_PLACE_STORE))
+                        {
+                            dist_s += NAV_ROUGH_STORE2_FIRST_EXTRA_MM;
+                        }
                     }
 
                     /* 原料区 -> 粗加工区遇到 12 号障碍绕路时，A* 路径是

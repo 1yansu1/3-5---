@@ -186,8 +186,34 @@ void Servo_Init(void)
 void Servo_SetAngle(ServoId_t id, float Angle)
 {
 	u8 i = (u8)id;
+	float new_angle;
+	float diff;
 
 	//编号越界就什么都不做。宁可不动，也不要让 s_amin[i] 越界去读别的内存
+	if (i >= SERVO_COUNT)
+	{
+		return;
+	}
+
+	new_angle = Servo_ClampAngle(i, Angle);
+	diff = new_angle - s_angle[i];
+
+	//变化小于死区就不重写 CCR：避免浮点/插值末段的小数位让脉宽来回跳 1us，
+	//舵机在目标附近来回找位置产生抖动和嗡嗡声
+	if ((diff < SERVO_CMD_DEADBAND_DEG) && (diff > -SERVO_CMD_DEADBAND_DEG))
+	{
+		return;
+	}
+
+	s_angle[i] = new_angle;
+	Servo_SetCompareByCh(s_ch[i], Servo_AngleToCCR(i, new_angle));
+}
+
+//强制设置角度：不管差多少都重写 CCR（绕过死区）
+void Servo_SetAngleForce(ServoId_t id, float Angle)
+{
+	u8 i = (u8)id;
+
 	if (i >= SERVO_COUNT)
 	{
 		return;

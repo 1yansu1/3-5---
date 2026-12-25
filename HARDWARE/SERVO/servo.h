@@ -163,6 +163,12 @@
 #define SERVO_ANGLE_MAX_LIST        { 359.0f,           359.0f,           180.0f           }
 
 /**
+  * 一次角度改动小于这个值就不重新写 PWM（度）。
+  * 防止浮点误差/插值末段的小数位让 CCR 来回跳 1us，舵机在目标附近嗡嗡抖。
+  */
+#define SERVO_CMD_DEADBAND_DEG      0.20f
+
+/**
   * 上电时每一路停在哪。当前：1 号 280°、2 号 0°、3 号 30°。
   * 初始化时是先算好 CCR 再打开定时器的，所以不会有"上电冲一下"。
   * 装好机械结构之后如果发现上电别着劲，再把对应角度改回中位 90°。
@@ -192,6 +198,12 @@ void  Servo_Init(void);
   * id 用 SERVO_1 / SERVO_2 / SERVO_3；id 越界时这个函数什么都不做。
   */
 void  Servo_SetAngle(ServoId_t id, float Angle);
+
+/**
+  * 强制设置角度：即使和当前角度一样小于死区也重写一次 CCR。
+  * 用于 2 号雷达舵机定时强制回到 270°（防止被干扰/跑偏）。
+  */
+void  Servo_SetAngleForce(ServoId_t id, float Angle);
 
 /**
   * 三个舵机一起设成同一个角度，上电摆中位、一键收拢之类的场合用它。

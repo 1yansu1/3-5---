@@ -55,25 +55,27 @@
 #define SEQ_LOOP_START          4U      /* 0-based：第 5 下开始循环 */
 
 /*============================ 4. 搬运物料 - 步进电机速度/行程 ============================*/
-#define GRAB_STEP_FREQ_HZ       15000U   /* 2号步进/通用脉冲频率Hz */
-#define GRAB_STEP1_FREQ_HZ       11000U  /* 1号步进短行程速度 */
-#define GRAB_STEP1_FREQ_UP_HZ    15000U  /* 1号步进上升速度（比短行程下降快一点） */
+#define GRAB_STEP_FREQ_HZ       20000U   /* 2号步进/通用脉冲频率Hz（15000→18000→20000，已到上限） */
+#define GRAB_STEP1_FREQ_HZ       15000U  /* 1号步进短行程速度（11000→13000→15000） */
+#define GRAB_STEP1_FREQ_UP_HZ    20000U  /* 1号步进上升速度（15000→18000→20000，已到上限） */
 #define GRAB_STEP1_FREQ_LONG_HZ  7200U   /* 1号步进大行程降速后的速度，震就再降到 6000/5000 */
 #define GRAB_STEP1_LONG_REVS     2.0f    /* 行程 >= 这么多圈就按慢速走 */
-#define GRAB_STEPPER_SETTLE_MS  150U   /* 抓取步进动作停稳等待ms */
-#define PLACE_STEPPER_SETTLE_MS 200U   /* 放置步进动作停稳等待ms */
+#define GRAB_STEPPER_SETTLE_MS  80U    /* 抓取步进动作停稳等待ms（150→100→80） */
+#define PLACE_STEPPER_SETTLE_MS 80U    /* 放置步进动作停稳等待ms（200→120→80，缩短动作间隔） */
 
 /*============================ 5. 搬运物料 - 舵机角度/缓动/等待 ============================*/
 #define GRAB_SERVO1_INIT_DEG    290.0f   /* 1 号舵机上电初始角 290°（PD12） */
 #define GRAB_SERVO2_INIT_DEG    270.0f  /* 2 号舵机上电初始角 270°（PD13） */
+#define SERVO2_HOLD_PERIOD_MS   1000U   /* 2号舵机防跑偏：每隔这么久强制重发一次 GRAB_SERVO2_INIT_DEG(270°) */
 #define GRAB_SERVO3_INIT_DEG    30.0f   /* 3号舵机上电初始角度 */
 #define GRAB_SERVO3_CLOSE_DEG   15.0f   /* 3 号舵机夹紧角度下限（机械零位 15 度） */
-#define GRAB_SERVO_SLEW_DPS     150.0f  /* 原料区舵机缓动最大角速度（度/秒），调小更柔更慢 */
-#define VISION_SERVO_GAP_FAST_MS 250U  /* 3号舵机只转 40~100 度，250ms 就到位 */
-#define VISION_SERVO_GAP_MS     350U   /* 舵机动作后普通等待ms */
-#define PLACE_SERVO_GAP_FAST_MS 450U    /* 3号舵机动作的基础等待（ms） */
-#define PLACE_SERVO_GAP_MS      700U    /* 1号舵机动作的基础等待（ms） */
-#define PLACE_SERVO_DEG_MS      3U   /* 放置舵机每度追加等待ms */
+#define GRAB_SERVO_SLEW_DPS     240.0f  /* 原料区舵机缓动最大角速度（度/秒，150→220→240），调小更柔更慢 */
+#define VISION_SERVO_GAP_FAST_MS 150U  /* 3号舵机只转 40~100 度，150ms 就到位 */
+#define VISION_SERVO_GAP_MS     180U   /* 舵机动作后普通等待ms（350→250→180） */
+#define PLACE_SERVO_GAP_FAST_MS 220U    /* 3号舵机动作的基础等待（ms，450→300→220） */
+#define PLACE_SERVO_GAP_MS      400U    /* 1号舵机动作的基础等待（ms，700→450→400） */
+#define PLACE_SERVO_DEG_MS      1U   /* 放置舵机每度追加等待ms（3号舵机用，3→2→1） */
+#define PLACE_BIG_SERVO1_DEG_MS 3U   /* 获取第1个物料/放回第1个槽位时1号舵机每度追加等待ms（大臂转200多度，等它到位再让步进1下降） */
 
 /*============================ 6. 原料区视觉对位与抓取 ============================*/
 #define VISION_TARGET_X         300      /* 对位纠正目标 X（与摄像头 MATERIAL_ALIGN_TX 一致） */
@@ -98,7 +100,7 @@
 #define GRAB_ALIGN_YAW_REANCHOR_DEG 8.0f /* 航向差超过它当作陀螺漂移/跳变，直接以当前车头为新基准不再猛转 */
 #define GRAB_ALIGN_YAW_MAX_FIXES 3U    /* 一轮里最多原地回正几次，超了也重锚，防止追着漂移一直转 */
 #define GRAB_ALIGN_YAW_SPEED   100     /* 回正转速 mm/s（原地转） */
-#define GRAB_ARM_SETTLE_MS     400U    /* 舵机动作完再等这么久，机械臂彻底到位才允许对位 */
+#define GRAB_ARM_SETTLE_MS     150U    /* 舵机动作完再等这么久，机械臂彻底到位才允许对位（400→250→150） */
 #define GRAB_ALIGN_LOST_TOL    30      /* 丢目标时，最后一次误差小于它就算对准 */
 #define GRAB_ALIGN_LOST_MS     1500U   /* 丢目标超过这么久：不再等，直接抓 */
 #define GRAB_LOST_GRAB_ENABLE   0       /* 1 = 丢目标超时后按最后坐标盲抓（原逻辑）；0 = 一直等目标回来 */
@@ -108,7 +110,7 @@
 #define GRAB_ARRIVE_TOL_SOFT_Y_PX 28   /* 宽松抓取窗口Y允许误差像素 */
 #define GRAB_SOFT_GRAB_MS         700U /* 在宽松窗口稳定这么久还进不去紧窗口，就按宽松的抓 */
 #define GRAB_GRAB_STILL_PX     12       /* 抓取前停稳判断的抖动容差，识别框本身会跳几个像素 */
-#define GRAB_REF_DWELL_MS      350U     /* 物块连续在紧窗口内这么久（按新帧计时），即使框抖动也判定停稳可抓；转盘转动不会在 ±12px 内停这么久 */
+#define GRAB_REF_DWELL_MS      250U     /* 物块连续在紧窗口内这么久（按新帧计时）才允许抓；转盘转动不会在 ±12px 内停这么久（350→250，配合提速） */
 #define GRAB_FIRST_DIRECT       0   /* 1=对位后直接抓第一段，不等GO/T */
 #define GRAB_AT_REF_STILL       1   /* 1=抓取前需连续100ms不动才允许抓 */
 
@@ -314,16 +316,17 @@
 
 /*============================ 18. 导航 - 绕路 / 分段距离微调（mm，调试绕路最常改这里） ============================*/
 #define NAV_ROUGH_STORE_FIRST_EXTRA_MM  25   /* 粗加工->暂存绕路第一段额外长度mm */
+#define NAV_ROUGH_STORE2_FIRST_EXTRA_MM 15   /* 第二轮粗加工->暂存绕路第一段（现场向右）再额外补的长度mm（在通用25mm基础上再加） */
 #define NAV_RAW_ROUGH_LEFT_EXTRA_MM     30   /* 原料区->粗加工区绕12号障碍：中间左段额外长度mm */
 #define NAV_ZONE2_HOME_LEFT_EXTRA_MM   50   /* 区2回启停区第一段额外长度mm */
 #define NAV_ZONE2_HOME_DOWN_EXTRA_MM   50   /* 区2回启停区第二段额外长度mm */
 
 /*============================ 19. 导航 - 原料区抓完前移 / 对位位移微调 ============================*/
-#define NAV_RAW_AFTER_GRAB_MM      50   /* 原料抓完向前的基准前移距离mm */
+#define NAV_RAW_AFTER_GRAB_MM      45   /* 原料抓完向前的基准前移距离mm（50→40→45） */
 #define NAV_RAW_AFTER_GRAB_SPEED   300   /* 原料抓完前移速度mm/s */
 #define NAV_RAW_SKIP_FWD_IF_ALIGN_MM 20   /* 对位前移超过此值，抓完不再前移 */
 #define NAV_RAW_UP_EXTRA_THRESH_MM   20   /* 对位后退超过此值，抓完额外前移 */
-#define NAV_RAW_UP_EXTRA_FWD_MM      30   /* 对位后退过多时额外前移距离mm */
+#define NAV_RAW_UP_EXTRA_FWD_MM      25   /* 对位后退过多时额外前移距离mm（30→25） */
 #define NAV_RAW_ALIGN_TRIM_START_MM  10   /* 对位位移超过此值开始线性增减前移mm */
 
 /*============================ 20. 导航 - 转弯复核 / 停站 / 超时 ============================*/

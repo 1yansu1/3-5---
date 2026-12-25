@@ -373,8 +373,19 @@ void USART1_SendCommand(const char *cmd)
     (void)USART1_TxPush(0xFFU);
 }
 
+static u8 s_txt_locked = 0U;
+
+void USART1_LockTxt(u8 lock)
+{
+    s_txt_locked = (lock != 0U) ? 1U : 0U;
+}
+
 void USART1_SendTxt(const char *txt)
 {
+    if (s_txt_locked != 0U)
+    {
+        return;
+    }
     const char *p;
     /* 一条完整指令 = 控件名 + ".txt=\"" + 内容 + "\"" + FF FF FF，
        一共比内容多出：名字几个字 + 6（.txt=" 这 6 个）+ 1（收尾的引号）+ 3 个 FF */

@@ -198,6 +198,8 @@ void USART1_SendCommand(const char *cmd);
        t0.txt="<txt>" + FF FF FF
    里头的 " 和 \ 要按陶晶驰的规矩转义（\" 和 \\），本函数不替你转 */
 void USART1_SendTxt(const char *txt);
+/* 任务码锁定：lock=1 后除解除锁定外，其他 USART1_SendTxt 一律丢弃，防止被雷达/抓取调试覆盖 */
+void USART1_LockTxt(u8 lock);
 
 /* 收到的一整帧数据 -> 在第 TJC_SPLIT_PLUS 个 '+' 后面自动插 TJC_SPLIT_CHARS，
    再套上 t0.txt="..." 和 FF FF FF。

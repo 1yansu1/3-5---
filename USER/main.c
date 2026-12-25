@@ -546,6 +546,25 @@ int main(void)
 #endif
         Nav_Task();
 
+        /* 2号雷达舵机防抖/防跑偏：不在雷达扫描流程时，定时强制回上电角 270°。
+           即使舵机被干扰/机械晃动转偏，也会被拉回来。 */
+        {
+            static u32 s_servo2_hold_tick = 0U;
+
+            if ((Nav_RadarScanActive() == 0U) &&
+                (Tick_Elapsed(s_servo2_hold_tick) >= SERVO2_HOLD_PERIOD_MS))
+            {
+                s_servo2_hold_tick = Tick_Get();
+                Servo_SetAngleForce(SERVO_2, GRAB_SERVO2_INIT_DEG);
+            }
+        }
+
+        /* 过了二维码区之后持续让串口屏显示任务码（最高优先级）。 */
+        if (Nav_IsPastQr() != 0U)
+        {
+            QR_TaskCodeShow();
+        }
+
         /* 车还在动就不刷屏：整屏 I2C 要几十毫秒，正好卡在转弯/刹车中间，
            这段时间轮子按上一次的速度跑，转出来的角度就忽多忽少。
            停下来再刷，屏幕上的数反而好读。 */
@@ -626,9 +645,7 @@ int main(void)
                            2 号上电角），第二次到原料区就能跳过初始化直接对位 */
                         Servo_SetAngle(SERVO_1, 68.0f);
                         Servo_SetAngle(SERVO_3, 90.0f);
-                        Servo_SetAngle(SERVO_2, GRAB_SERVO2_INIT_DEG);
-                        s_servo2_deg       = GRAB_SERVO2_INIT_DEG;
-                        s_servo2_deg_valid = 0U;   /* 相对角度从 270 重新算 */
+                        /* 2 号舵机只给雷达扫描用：这里不再下发角度，避免暂存区放完时动它 */
                     }
 
                     /* 对位+放置完成后继续沿路线走（取料 / 暂存区 / 回启停区） */
@@ -641,6 +658,9 @@ int main(void)
             }
             else if (Nav_ActionIsQr() != 0U)
             {
+                /* 二维码区：串口屏最高优先级显示当前任务码并锁定，
+                   不让障碍物方格/抓取调试信息覆盖。 */
+                QR_TaskCodeShow();
                 /* 二维码位：装了模块就等 QR_Task 扫到后 Nav_QrReady() 放行；
                    没装模块（NAV_QR_WAIT_ENABLE=0）直接放行，用默认任务码 */
 #if (NAV_QR_WAIT_ENABLE == 0)
